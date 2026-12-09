@@ -83,6 +83,16 @@ type tenant struct {
 	GitHub       github
 	IncusProject string
 	CapacityMem  string
+	// ConvergeOnMain lists the app repos whose push to main converges one of the
+	// tenant's VMs (rendered as the dispatcher's branch_pokes).
+	ConvergeOnMain []convergeOnMain
+}
+
+// convergeOnMain is one validated `converge_on_main:` entry: a bare repo name under
+// the tenant's own GitHub owner and the name of one of the tenant's vms[].
+type convergeOnMain struct {
+	Repo string
+	VM   string
 }
 
 // platformCI is a validated `platform.ci` block (G24): the platform org runs its
@@ -146,7 +156,14 @@ type tenantRow struct {
 	GitHub       yaml.Node `yaml:"github"`
 	IncusProject yaml.Node `yaml:"incus_project"`
 	Capacity     yaml.Node `yaml:"capacity"`
-	Legacy       legacyRow `yaml:",inline"`
+	// ConvergeOnMain is optional: absent or null means no branch pokes.
+	ConvergeOnMain yaml.Node `yaml:"converge_on_main"`
+	Legacy         legacyRow `yaml:",inline"`
+}
+
+type convergeOnMainRow struct {
+	Repo yaml.Node `yaml:"repo"`
+	VM   yaml.Node `yaml:"vm"`
 }
 
 type capacityRow struct {
@@ -435,6 +452,7 @@ func (v *validator) tenant(i int, n *yaml.Node, seenNames map[string]struct{}) t
 		v.errf("%s: capacity.mem — %s", where, problem)
 	}
 	t.CapacityMem = text
+	t.ConvergeOnMain = v.convergeOnMain(where, &row.ConvergeOnMain)
 
 	for _, key := range row.Legacy.keys() {
 		v.errf("%s: %s belongs to the pre-bartixcloud schema — remove it (C2)", where, key)
@@ -442,6 +460,79 @@ func (v *validator) tenant(i int, n *yaml.Node, seenNames map[string]struct{}) t
 
 	v.noteUnique(where, &row.IncusProject, &row.GitHub)
 	return t
+}
+
+// convergeOnMain validates a tenant's optional `converge_on_main:` list. Shape and
+// repo names are checked here; that each vm is one of the tenant's own is checked
+// once vms[] has been read (see checkConvergeOnMain).
+func (v *validator) convergeOnMain(where string, n *yaml.Node) []convergeOnMain {
+	if isNull(n) {
+		return nil
+	}
+	items, ok := itemsOf(n)
+	if !ok {
+		v.errf("%s: converge_on_main must be a list of {repo, vm}, got %s", where, repr(n))
+		return nil
+	}
+	var out []convergeOnMain
+	seen := map[convergeOnMain]struct{}{}
+	for i, item := range items {
+		loc := fmt.Sprintf("%s: converge_on_main[%d]", where, i)
+		row, err := decodeRow[convergeOnMainRow](item)
+		if err != nil {
+			v.errf("%s: must be a mapping with repo and vm", loc)
+			continue
+		}
+		repo, repoIsStr := stringOf(&row.Repo)
+		vm, vmIsStr := stringOf(&row.VM)
+		if !repoIsStr || !isRepoName(repo) {
+			v.errf("%s: repo must be a bare repo name, got %s", loc, repr(&row.Repo))
+			continue
+		}
+		if !vmIsStr || !nameRe.MatchString(vm) {
+			v.errf("%s: vm must match %s, got %s", loc, nameRePattern, repr(&row.VM))
+			continue
+		}
+		entry := convergeOnMain{Repo: repo, VM: vm}
+		if _, dup := seen[entry]; dup {
+			v.errf("%s: %s -> %s is listed twice", loc, repo, vm)
+			continue
+		}
+		seen[entry] = struct{}{}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// vmInfo is what the converge_on_main cross-check needs from a valid vms[] row.
+type vmInfo struct {
+	Role   vmRole
+	Tenant string // empty for a platform VM
+}
+
+// checkConvergeOnMain requires every converge_on_main vm to be a nuk host of the
+// tenant that lists it: a poke is `systemctl start nuk-converge.service` inside the
+// VM, which a platform VM of another tenant, a devbox (no nuk, G21) or a name that
+// does not exist cannot answer. A silently dead branch poke is the failure this
+// config exists to remove.
+func (v *validator) checkConvergeOnMain(tenants []tenant, vms map[string]vmInfo) {
+	if vms == nil {
+		return // vms[] itself is already reported; do not add a "not in vms[]" per entry
+	}
+	for i, t := range tenants {
+		for _, entry := range t.ConvergeOnMain {
+			where := fmt.Sprintf("tenants[%d]: converge_on_main %s -> %s", i, entry.Repo, entry.VM)
+			info, ok := vms[entry.VM]
+			switch {
+			case !ok:
+				v.errf("%s: vm %s is not in vms[]", where, pyQuote(entry.VM))
+			case info.Tenant != t.Name:
+				v.errf("%s: vm %s does not belong to tenant %s", where, pyQuote(entry.VM), pyQuote(t.Name))
+			case info.Role == roleDevbox:
+				v.errf("%s: vm %s is a devbox and runs no nuk-converge", where, pyQuote(entry.VM))
+			}
+		}
+	}
 }
 
 // platformCIBlock validates the platform's optional `ci:` block. Absent or null
@@ -531,13 +622,15 @@ func (v *validator) unique() {
 	}
 }
 
-func (v *validator) vms(n *yaml.Node, tenantNames map[string]struct{}) {
+// vms validates vms[] and returns the valid rows by name for cross-checks.
+func (v *validator) vms(n *yaml.Node, tenantNames map[string]struct{}) map[string]vmInfo {
 	items, ok := itemsOf(n)
 	if !ok || len(items) == 0 {
 		v.errf("tenants.yml: vms must be a non-empty list")
-		return
+		return nil
 	}
 	seen := map[string]struct{}{}
+	info := map[string]vmInfo{}
 	for i, item := range items {
 		where := fmt.Sprintf("vms[%d]", i)
 		row, err := decodeRow[vmRow](item)
@@ -549,17 +642,28 @@ func (v *validator) vms(n *yaml.Node, tenantNames map[string]struct{}) {
 			v.errf("%s: %v", where, err)
 			continue
 		}
-		v.name(where, &row.Name, seen)
-		if role, isStr := stringOf(&row.Role); !isStr || !vmRole(role).valid() {
+		name := v.name(where, &row.Name, seen)
+		entry := vmInfo{}
+		roleText, roleIsStr := stringOf(&row.Role)
+		roleOK := roleIsStr && vmRole(roleText).valid()
+		if !roleOK {
 			v.errf("%s: role must be one of %s, got %s", where, pyStrList(vmRoleNames), repr(&row.Role))
 		}
+		entry.Role = vmRole(roleText)
+		tenantOK := true
 		// C2 writes platform VMs as `tenant: null`: only a named tenant is checked.
 		if !isNull(&row.Tenant) {
-			if tenant, isStr := stringOf(&row.Tenant); !isStr || !hasKey(tenantNames, tenant) {
+			tenant, isStr := stringOf(&row.Tenant)
+			if tenantOK = isStr && hasKey(tenantNames, tenant); !tenantOK {
 				v.errf("%s: tenant %s is not a tenants[] name", where, repr(&row.Tenant))
 			}
+			entry.Tenant = tenant
+		}
+		if name != "" && roleOK && tenantOK {
+			info[name] = entry
 		}
 	}
+	return info
 }
 
 // validate returns the validated configuration, or the human-readable errors
@@ -638,7 +742,7 @@ func validate(doc *tenantsDoc, incusProjects map[string]struct{}) (*config, []st
 	}
 
 	v.unique()
-	v.vms(&doc.VMs, seenNames)
+	v.checkConvergeOnMain(cfg.Tenants, v.vms(&doc.VMs, seenNames))
 	if len(v.errs) > 0 {
 		return nil, v.errs
 	}

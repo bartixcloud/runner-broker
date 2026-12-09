@@ -252,6 +252,63 @@ func TestPokeRunsTheContractArgvOnEveryTarget(t *testing.T) {
 	}
 }
 
+func mainPushBody(inst int, repo, ref string, deleted bool) string {
+	return fmt.Sprintf(`{"installation":{"id":%d},"repository":{"full_name":%q},"ref":%q,"deleted":%t,"head_commit":{"id":%q}}`,
+		inst, repo, ref, deleted, testCommit)
+}
+
+func TestMainPushPokesTheBranchTargetsAndPostsNoStatus(t *testing.T) {
+	poster := &fakePoster{}
+	h := newHarness(t, func(s *Server) { s.Poster = poster })
+	code, msg := h.post("push", mainPushBody(102, "alpha-org/site", "refs/heads/main", false))
+	if code != 202 || msg != "poking 1 vm(s)" {
+		t.Fatalf("got %d %q, want 202 poking 1 vm(s)", code, msg)
+	}
+	h.srv.Wait()
+	want := [][]string{wantPokeArgv("alpha-org", "alpha-org-app")}
+	if got := sortedArgvs(h.runner); !slices.EqualFunc(got, want, slices.Equal) {
+		t.Errorf("argv = %q, want %q", got, want)
+	}
+	if n := len(poster.posted()); n != 0 {
+		t.Errorf("posted %d statuses for a branch poke, want none", n)
+	}
+}
+
+func TestMainPushPokeNeedsAValidSignature(t *testing.T) {
+	h := newHarness(t)
+	body := mainPushBody(102, "alpha-org/site", "refs/heads/main", false)
+	headers := signedHeaders(t, "push", []byte(body))
+	headers["X-Hub-Signature-256"] = "sha256=" + strings.Repeat("0", 64)
+	code, _, _ := h.do("POST", "/github", strings.NewReader(body), headers)
+	if code != 401 {
+		t.Fatalf("code = %d, want 401", code)
+	}
+	h.srv.Wait()
+	if got := sortedArgvs(h.runner); len(got) != 0 {
+		t.Errorf("a badly signed main push ran %q", got)
+	}
+}
+
+func TestMainPushThatMustNotPokeRunsNothing(t *testing.T) {
+	h := newHarness(t)
+	for name, body := range map[string]string{
+		"deleted main":  mainPushBody(102, "alpha-org/site", "refs/heads/main", true),
+		"other branch":  mainPushBody(102, "alpha-org/site", "refs/heads/dev", false),
+		"unlisted repo": mainPushBody(102, "alpha-org/other", "refs/heads/main", false),
+	} {
+		if code, _ := h.post("push", body); code != 202 {
+			t.Errorf("%s: code = %d, want 202", name, code)
+		}
+	}
+	if code, _ := h.post("push", mainPushBody(102, "juno/site", "refs/heads/main", false)); code != 403 {
+		t.Errorf("foreign owner: code = %d, want 403", code)
+	}
+	h.srv.Wait()
+	if got := sortedArgvs(h.runner); len(got) != 0 {
+		t.Errorf("ran %q, want nothing", got)
+	}
+}
+
 func TestTagPushPokePostsTheConvergeStatus(t *testing.T) {
 	runner := &fakeRunner{outputs: map[string]string{
 		"alpha-org-app": convergeStatusJSON(t, "alpha-org", map[string]any{

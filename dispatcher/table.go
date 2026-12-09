@@ -91,7 +91,11 @@ func parseTable(data []byte) (Table, error) {
 	if err := validateInstallations(t.Installations); err != nil {
 		return Table{}, err
 	}
-	if err := validatePokes(t.Pokes); err != nil {
+	if err := validatePokes("pokes", t.Pokes); err != nil {
+		return Table{}, err
+	}
+	// Optional: nil is "no branch pokes", never a parse failure.
+	if err := validatePokes("branch_pokes", t.BranchPokes); err != nil {
 		return Table{}, err
 	}
 	if err := validateOrg(t.Org, t.Installations); err != nil {
@@ -115,19 +119,21 @@ func validateInstallations(m map[string]Installation) error {
 	return nil
 }
 
-func validatePokes(m map[string][]PokeTarget) error {
+// validatePokes checks one poke mapping; section names it in the error ("pokes" or
+// "branch_pokes").
+func validatePokes(section string, m map[string][]PokeTarget) error {
 	for _, repo := range slices.Sorted(maps.Keys(m)) {
 		// Route lower-cases the repo before the lookup, so any other key is dead weight.
 		owner, name, found := strings.Cut(repo, "/")
 		if !found || owner == "" || name == "" || repo != strings.ToLower(repo) {
-			return fmt.Errorf("pokes key %q must be a lower-case <owner>/<repo>", repo)
+			return fmt.Errorf("%s key %q must be a lower-case <owner>/<repo>", section, repo)
 		}
 		for _, target := range m[repo] {
 			if !validName(target.Project) {
-				return fmt.Errorf("pokes %q: project %q is not a valid name", repo, target.Project)
+				return fmt.Errorf("%s %q: project %q is not a valid name", section, repo, target.Project)
 			}
 			if !validName(target.VM) {
-				return fmt.Errorf("pokes %q: vm %q is not a valid name", repo, target.VM)
+				return fmt.Errorf("%s %q: vm %q is not a valid name", section, repo, target.VM)
 			}
 		}
 	}
