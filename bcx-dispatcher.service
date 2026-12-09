@@ -15,6 +15,10 @@ RestartSec=5
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
+# `incus exec` (the poke) needs a writable client config dir; ProtectHome=yes leaves
+# /root read-only, so it failed with "mkdir /root/.config: read-only file system".
+StateDirectory=bcx-dispatcher
+Environment=INCUS_CONF=/var/lib/bcx-dispatcher/incus
 
 [Install]
 WantedBy=multi-user.target
