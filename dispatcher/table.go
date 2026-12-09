@@ -98,6 +98,11 @@ func parseTable(data []byte) (Table, error) {
 	if err := validatePokes("branch_pokes", t.BranchPokes); err != nil {
 		return Table{}, err
 	}
+	// Org mode routes through RouteOrg, which never reads BranchPokes: refuse the
+	// combination instead of accepting a key that silently does nothing.
+	if t.Org != nil && len(t.BranchPokes) > 0 {
+		return Table{}, errors.New(`"branch_pokes" is not supported together with an "org" section`)
+	}
 	if err := validateOrg(t.Org, t.Installations); err != nil {
 		return Table{}, err
 	}

@@ -103,6 +103,10 @@ func TestRejectsBadConvergeOnMain(t *testing.T) {
 			map[string]any{"repo": "site", "vm": "alpha-org-app"},
 			map[string]any{"repo": "site", "vm": "alpha-org-app"},
 		}, "is listed twice"},
+		"duplicate by case": {[]any{
+			map[string]any{"repo": "Site", "vm": "alpha-org-app"},
+			map[string]any{"repo": "site", "vm": "alpha-org-app"},
+		}, "is listed twice"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -168,5 +172,24 @@ func TestRenderedBranchPokesRouteAMainPushInTheDispatcher(t *testing.T) {
 	}
 	if d := dispatcher.Route("push", payload("102", "alpha-org/site", "refs/heads/dev"), table); d.Action != dispatcher.ActionIgnore {
 		t.Errorf("other branch: decision = %+v, want ignore", d)
+	}
+}
+
+// TestRenderStillNeedsAnInfraPokeTargetPerTenant pins a known gap: C3 makes the
+// generator refuse a tenant whose <owner>/infra has no poke targets, and kolbeapp-de
+// has no infra repo. Until that rule is relaxed, branch_pokes for such a tenant can
+// only be written into dispatcher.json by hand (DEPLOY.md, "Limits").
+func TestRenderStillNeedsAnInfraPokeTargetPerTenant(t *testing.T) {
+	orig := pokeTargets
+	pokeTargets = func(_, repo string) ([][2]string, error) {
+		if strings.EqualFold(repo, "alpha-org/infra") {
+			return nil, nil // the tenant has no infra repo
+		}
+		return pokes[strings.ToLower(repo)], nil
+	}
+	t.Cleanup(func() { pokeTargets = orig })
+	err := renderErr(t, docWithMainPoke(t))
+	if err == nil || !strings.Contains(err.Error(), "alpha-org/infra") {
+		t.Errorf("err = %v, want the C3 no-targets refusal for alpha-org/infra", err)
 	}
 }

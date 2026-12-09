@@ -283,6 +283,8 @@ Hosts that follow a branch instead of signed tags (Kolbe test and shadow, via nu
   the host is already on a newer commit).
 - Absent or empty means no branch pokes; an older `dispatcher.json` stays valid.
 - A repo may be in `pokes` (tag) and `branch_pokes` (main) at once; they are independent.
+- A non-empty `branch_pokes` together with an `org` section is refused at startup (org
+  mode does not read it).
 
 In `tenants.yml` the generator renders it from the tenant row; each `vm` must be a
 `vms[]` entry of that same tenant and not a `devbox`, the project is the row's
@@ -316,11 +318,22 @@ Limits:
   applying. A pin commit landing mid-converge of the previous push waits for the next
   poke or the 6 h timer. Builds usually outlast a converge, so the push CI needs is
   normally safe; a push that follows another within a converge's duration is not.
-- Prod releases have the same latency for the same reason: `promote.py` pushes a signed
-  `v*` tag on `kolbeapp-de/lernstanderfassung`, but that repo has no `pokes` entry
-  (only `<owner>/infra` repos do), so prod converges on the timer. Config-only fix,
-  no code change: `"pokes": {"kolbeapp-de/lernstanderfassung": [["kolbeapp-de", "kolbe-app"]]}`.
-  The tag path then posts a converge status on the tag's commit.
+- The generator cannot yet render this for Kolbe end to end. It still demands at least
+  one poke target for every tenant's `<owner>/infra` (C3), and `kolbeapp-de` has no
+  infra repo (its manifests live in the app repo), so a target-schema `tenants.yml`
+  with that tenant fails before `converge_on_main` is read
+  (`TestRenderStillNeedsAnInfraPokeTargetPerTenant`). Until the generator accepts a
+  tenant without an infra repo, `branch_pokes` for Kolbe is written into
+  `dispatcher.json` by hand, as above.
+- Prod releases have the same up-to-6 h latency. `promote.py` pushes a signed `v*` tag
+  on `kolbeapp-de/lernstanderfassung`, but the tag path only pokes repos in `pokes`,
+  and the generator only writes `<owner>/infra` keys there, so that repo has no entry
+  and prod converges on the timer. Candidate fix: a `pokes` entry for the app repo
+  pointing at the VM that serves prod. Verify first which VM that is (this change only
+  covers test and shadow on `kolbe-app`) and which source name its converge status
+  carries, since the tag path posts a status that goes red when the host's applied
+  commit differs from the tag's. A hand-added entry is also dropped by the next
+  generator run, so the durable fix needs a generator change (the same one as above).
 
 ## Security invariants
 

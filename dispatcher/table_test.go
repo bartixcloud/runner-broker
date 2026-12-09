@@ -91,6 +91,19 @@ func TestLoadTableBranchPokesFailClosed(t *testing.T) {
 	}
 }
 
+func TestLoadTableRefusesBranchPokesInOrgMode(t *testing.T) {
+	text := `{"installations":{"5":{"owner":"ekd-akd","tenant":null}},"pokes":{},` +
+		`"branch_pokes":{"ekd-akd/app":[["p","vm"]]},"org":` + orgMinimal + `}`
+	if _, err := loadTableText(t, text); err == nil || !strings.Contains(err.Error(), "branch_pokes") {
+		t.Errorf("err = %v, want one naming branch_pokes", err)
+	}
+	// An empty mapping is no configuration and stays valid next to an org section.
+	text = strings.Replace(text, `{"ekd-akd/app":[["p","vm"]]}`, `{}`, 1)
+	if _, err := loadTableText(t, text); err != nil {
+		t.Errorf("empty branch_pokes with org: %v", err)
+	}
+}
+
 func TestLoadTableMissingFileIsAnErrorNamingThePath(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "absent.json")
 	_, err := LoadTable(path)

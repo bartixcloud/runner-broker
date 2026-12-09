@@ -475,6 +475,8 @@ func (v *validator) convergeOnMain(where string, n *yaml.Node) []convergeOnMain 
 		return nil
 	}
 	var out []convergeOnMain
+	// Keyed on the lower-cased repo: the dispatcher's table is, so App and app are
+	// one repo and listing both would poke the same VM twice.
 	seen := map[convergeOnMain]struct{}{}
 	for i, item := range items {
 		loc := fmt.Sprintf("%s: converge_on_main[%d]", where, i)
@@ -494,11 +496,12 @@ func (v *validator) convergeOnMain(where string, n *yaml.Node) []convergeOnMain 
 			continue
 		}
 		entry := convergeOnMain{Repo: repo, VM: vm}
-		if _, dup := seen[entry]; dup {
+		key := convergeOnMain{Repo: strings.ToLower(repo), VM: vm}
+		if _, dup := seen[key]; dup {
 			v.errf("%s: %s -> %s is listed twice", loc, repo, vm)
 			continue
 		}
-		seen[entry] = struct{}{}
+		seen[key] = struct{}{}
 		out = append(out, entry)
 	}
 	return out
