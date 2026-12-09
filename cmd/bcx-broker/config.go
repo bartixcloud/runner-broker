@@ -28,6 +28,8 @@ type Config struct {
 	IncusProject    string
 	RunnerGroupID   int
 	MemFloor        uint64
+	DiskFloor       uint64 // free bytes the incus pool must keep after a new runner's disk
+	DiskPool        string // the incus pool the runner VMs live on
 	CapacityMem     uint64 // validated only; admission uses MemFloor plus the tier's mem
 	TiersFile       string
 	Socket          string
@@ -126,6 +128,11 @@ func loadConfig(lookup func(string) (string, bool)) (Config, error) {
 	if cfg.MemFloor, err = mem.ParseMemBytes(get("BROKER_MEM_FLOOR", "6GiB")); err != nil {
 		fail("BROKER_MEM_FLOOR: %v", err)
 	}
+	// Same rule as the memory floor: a value that does not parse stops the unit.
+	if cfg.DiskFloor, err = mem.ParseMemBytes(get("BROKER_DISK_FLOOR", "25GiB")); err != nil {
+		fail("BROKER_DISK_FLOOR: %v", err)
+	}
+	cfg.DiskPool = get("BROKER_DISK_POOL", "default")
 	if v, ok := lookup("BROKER_CAPACITY_MEM"); ok {
 		if cfg.CapacityMem, err = mem.ParseMemBytes(v); err != nil {
 			fail("BROKER_CAPACITY_MEM: %v", err)
@@ -234,6 +241,7 @@ func (c Config) apply() {
 	incusProject = c.IncusProject
 	runnerGroupDefault = c.RunnerGroupID
 	memFloorBytes = c.MemFloor
+	diskFloorBytes, diskPool = c.DiskFloor, c.DiskPool
 	tiersFile, socketPath = c.TiersFile, c.Socket
 	ageKey, secretsAge = c.AgeKey, c.SecretsAge
 }

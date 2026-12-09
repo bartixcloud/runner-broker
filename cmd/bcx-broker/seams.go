@@ -22,6 +22,11 @@ var httpClient = &http.Client{Timeout: 20 * time.Second}
 // availableBytes is a seam over mem.AvailableBytes.
 var availableBytes = func() (uint64, error) { return memAvailable() }
 
+// poolFreeBytes is the seam for the free space of the incus storage pool the runner
+// VMs live on. A pool that fills up pauses every VM on it (2026-11-11), so the broker
+// refuses a new runner before that, not after.
+var poolFreeBytes = func() (uint64, error) { return incusPoolFree(diskPool) }
+
 func memAvailable() (uint64, error) {
 	return mem.AvailableBytes("/proc/meminfo")
 }
