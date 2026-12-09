@@ -56,6 +56,9 @@ func TestDispatcherUnit(t *testing.T) {
 	bExpect(t, u, "Service", "NoNewPrivileges", "yes")
 	bExpect(t, u, "Service", "PrivateTmp", "yes")
 	bExpect(t, u, "Service", "ProtectHome", "yes")
+	// The poke runs `incus exec`, which needs a writable client config dir.
+	bExpect(t, u, "Service", "StateDirectory", "bcx-dispatcher")
+	bExpect(t, u, "Service", "Environment", "INCUS_CONF=/var/lib/bcx-dispatcher/incus")
 	// 172.17.0.1 is docker0's address: it exists only once dockerd is up.
 	bExpect(t, u, "Unit", "After", "network-online.target docker.service incus.service")
 	bExpect(t, u, "Install", "WantedBy", "multi-user.target")

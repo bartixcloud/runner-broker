@@ -143,6 +143,9 @@ type installation struct {
 type dispatcherTable struct {
 	Installations map[string]installation `json:"installations"`
 	Pokes         map[string][][2]string  `json:"pokes"`
+	// BranchPokes is omitted when empty so a tenants.yml without converge_on_main
+	// renders the same bytes as before the key existed.
+	BranchPokes map[string][][2]string `json:"branch_pokes,omitempty"`
 }
 
 func installationKey(gh github) string { return strconv.FormatInt(gh.InstallationID, 10) }
@@ -205,6 +208,24 @@ func renderDispatcherMap(cfg *config, tenantsYml string) (string, error) {
 			}
 		}
 		table.Pokes[strings.ToLower(r)] = targets
+	}
+
+	for _, t := range cfg.Tenants {
+		for _, entry := range t.ConvergeOnMain {
+			if err := errors.Join(
+				checkDispatcherName("owner", t.GitHub.Target),
+				checkDispatcherName("project", t.IncusProject),
+				checkDispatcherName("vm", entry.VM),
+			); err != nil {
+				return "", fmt.Errorf("tenant %s converge_on_main: %w", t.Name, err)
+			}
+			if table.BranchPokes == nil {
+				table.BranchPokes = map[string][][2]string{}
+			}
+			// The dispatcher looks the repo up lower-cased, like pokes.
+			key := strings.ToLower(t.GitHub.Target + "/" + entry.Repo)
+			table.BranchPokes[key] = append(table.BranchPokes[key], [2]string{t.IncusProject, entry.VM})
+		}
 	}
 
 	b, err := json.MarshalIndent(table, "", "  ")

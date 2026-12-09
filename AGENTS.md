@@ -35,7 +35,7 @@ golangci-lint run ./...   # .golangci.yml: standard + forcetypeassert
 |---|---|---|
 | `mem/` | library | memory-size parsing, `MemAvailable` |
 | `appauth/` | library | GitHub App RS256 JWT, installation-token cache |
-| `dispatcher/` | library | HMAC check, routing by installation id, `v*` tag poke; org mode (`org` section: backup, detection port, mirror dispatch) |
+| `dispatcher/` | library | HMAC check, routing by installation id, `v*` tag poke, `branch_pokes` main-push poke; org mode (`org` section: backup, detection port, mirror dispatch) |
 | `cmd/bcx-dispatcher/` | `bcx-dispatcher` | webhook endpoint on `172.17.0.1:9100` |
 | `cmd/bcx-broker/` | `bcx-broker` | per-tenant broker on `/run/bcx-broker/<tenant>.sock` |
 | `cmd/bcx-reap/` | `bcx-reap` | orphan reaper (oneshot, timer-driven) |

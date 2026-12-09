@@ -19,6 +19,11 @@ func testTable() Table {
 			"alpha-org/infra":   {{"platform", "ingress"}, {"platform", "bartix-db"}, {"alpha-org", "alpha-org-app"}},
 			"juno/infra":        {{"platform", "ingress"}, {"platform", "bartix-db"}},
 		},
+		BranchPokes: map[string][]PokeTarget{
+			"alpha-org/site": {{"alpha-org", "alpha-org-app"}},
+			"juno/site":      {{"juno", "juno-app"}},
+			"juno/empty":     {},
+		},
 	}
 }
 
@@ -423,6 +428,105 @@ func TestRouteDoesNotMutateItsTable(t *testing.T) {
 	}
 	d.Targets[0] = PokeTarget{"evil", "evil"}
 	if got := table.Pokes["alpha-org/infra"][0]; got != (PokeTarget{"platform", "ingress"}) {
+		t.Errorf("mutating the decision changed the table: %v", got)
+	}
+}
+
+// ------------------------------------------------------------ branch pokes ----
+
+func TestRoutePokesOnAPushToMainOfABranchPokeRepo(t *testing.T) {
+	d := Route("push", pushOf("102", "alpha-org/site", "refs/heads/main", false), testTable())
+	if d.Action != ActionPoke {
+		t.Fatalf("action = %v, want poke (reason %q)", d.Action, d.Reason)
+	}
+	sameTargets(t, d.Targets, []PokeTarget{{"alpha-org", "alpha-org-app"}})
+	if d.Report != nil {
+		t.Errorf("a main-push poke must not report a commit status, got %+v", d.Report)
+	}
+}
+
+func TestRouteMainPushPokeIsCaseInsensitive(t *testing.T) {
+	// The installation owner is "Juno" and GitHub may spell the repo either way.
+	d := Route("push", pushOf("103", "Juno/Site", "refs/heads/main", false), testTable())
+	if d.Action != ActionPoke {
+		t.Fatalf("action = %v, want poke (reason %q)", d.Action, d.Reason)
+	}
+	sameTargets(t, d.Targets, []PokeTarget{{"juno", "juno-app"}})
+}
+
+func TestRouteMainPushPokesEvenWhenTheHeadCommitIsMissing(t *testing.T) {
+	// A force-push to an empty state or a payload without head_commit still pokes:
+	// the poke needs no content.
+	p := pushOf("102", "alpha-org/site", "refs/heads/main", false)
+	p.HeadCommit = HeadCommitRef{}
+	if d := Route("push", p, testTable()); d.Action != ActionPoke {
+		t.Errorf("action = %v, want poke", d.Action)
+	}
+}
+
+func TestRouteOnlyExactlyMainOfAConfiguredRepoPokes(t *testing.T) {
+	cases := map[string]Payload{
+		"deleted main":          pushOf("102", "alpha-org/site", "refs/heads/main", true),
+		"main prefix":           pushOf("102", "alpha-org/site", "refs/heads/main-old", false),
+		"main subpath":          pushOf("102", "alpha-org/site", "refs/heads/main/x", false),
+		"capitalised":           pushOf("102", "alpha-org/site", "refs/heads/Main", false),
+		"other branch":          pushOf("102", "alpha-org/site", "refs/heads/feature", false),
+		"master":                pushOf("102", "alpha-org/site", "refs/heads/master", false),
+		"bare main":             pushOf("102", "alpha-org/site", "main", false),
+		"tag named main":        pushOf("102", "alpha-org/site", "refs/tags/main", false),
+		"unlisted repo":         pushOf("102", "alpha-org/other", "refs/heads/main", false),
+		"infra repo is not too": pushOf("102", "alpha-org/infra", "refs/heads/main", false),
+		"listed with no target": pushOf("103", "juno/empty", "refs/heads/main", false),
+		"no repository":         pushOf("102", "", "refs/heads/main", false),
+	}
+	for name, payload := range cases {
+		t.Run(name, func(t *testing.T) {
+			d := Route("push", payload, testTable())
+			if d.Action != ActionIgnore {
+				t.Errorf("decision = %+v, want ignore", d)
+			}
+			if d.Reason == "" {
+				t.Error("an ignore must say why")
+			}
+		})
+	}
+}
+
+func TestRouteMainPushOfAForeignOwnersRepoIsRejectedNotPoked(t *testing.T) {
+	// juno/site is a branch-poke repo, but installation 102 belongs to alpha-org.
+	d := Route("push", pushOf("102", "juno/site", "refs/heads/main", false), testTable())
+	if d.Action != ActionReject {
+		t.Errorf("action = %v, want reject", d.Action)
+	}
+	d = Route("push", pushOf("999", "alpha-org/site", "refs/heads/main", false), testTable())
+	if d.Action != ActionReject {
+		t.Errorf("unknown installation: action = %v, want reject", d.Action)
+	}
+}
+
+func TestRouteBranchPokeConfigDoesNotMakeATagPush(t *testing.T) {
+	// A v* tag on a branch-poke repo stays on the tag path: here the tenant's
+	// infra pin, never a poke of the branch targets.
+	d := Route("push", pushOf("102", "alpha-org/site", "refs/tags/v1.2.0", false), testTable())
+	if d.Action != ActionPin {
+		t.Errorf("action = %v, want pin (reason %q)", d.Action, d.Reason)
+	}
+}
+
+func TestRouteWithoutBranchPokesBehavesAsBefore(t *testing.T) {
+	table := testTable()
+	table.BranchPokes = nil
+	d := Route("push", pushOf("102", "alpha-org/site", "refs/heads/main", false), table)
+	if d.Action != ActionIgnore || d.Reason != "push is not a new v* tag" {
+		t.Errorf("decision = %+v, want the old ignore", d)
+	}
+}
+
+func TestRouteMainPushDecisionDoesNotAliasTheTable(t *testing.T) {
+	table := testTable()
+	d := Route("push", pushOf("102", "alpha-org/site", "refs/heads/main", false), table)
+	d.Targets[0] = PokeTarget{"evil", "evil"}
+	if got := table.BranchPokes["alpha-org/site"][0]; got != (PokeTarget{"alpha-org", "alpha-org-app"}) {
 		t.Errorf("mutating the decision changed the table: %v", got)
 	}
 }

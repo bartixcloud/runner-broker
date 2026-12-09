@@ -19,6 +19,11 @@ const tableJSON = `{
     "bartixcloud/infra": [["platform", "ingress"], ["alpha-org", "alpha-org-app"]],
     "alpha-org/infra": [["platform", "ingress"], ["platform", "bartix-db"], ["alpha-org", "alpha-org-app"]],
     "juno/infra": [["platform", "ingress"], ["platform", "bartix-db"]]
+  },
+  "branch_pokes": {
+    "alpha-org/site": [["alpha-org", "alpha-org-app"]],
+    "juno/site": [["juno", "juno-app"]],
+    "juno/empty": []
   }
 }`
 
@@ -49,6 +54,53 @@ func TestLoadTableAcceptsEmptyMappingsAndEmptyTargetLists(t *testing.T) {
 		if _, err := loadTableText(t, text); err != nil {
 			t.Errorf("%s: %v", text, err)
 		}
+	}
+}
+
+func TestLoadTableBranchPokesAreOptional(t *testing.T) {
+	for name, text := range map[string]string{
+		"absent": `{"installations":{},"pokes":{}}`,
+		"null":   `{"installations":{},"pokes":{},"branch_pokes":null}`,
+		"empty":  `{"installations":{},"pokes":{},"branch_pokes":{}}`,
+	} {
+		got, err := loadTableText(t, text)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if len(got.BranchPokes) != 0 {
+			t.Errorf("%s: BranchPokes = %v, want none", name, got.BranchPokes)
+		}
+	}
+}
+
+func TestLoadTableBranchPokesFailClosed(t *testing.T) {
+	const base = `{"installations":{},"pokes":{},`
+	for name, tc := range map[string]struct{ text, want string }{
+		"key not lower-case": {base + `"branch_pokes":{"O/app":[["p","vm"]]}}`, "branch_pokes key"},
+		"key without slash":  {base + `"branch_pokes":{"app":[["p","vm"]]}}`, "branch_pokes key"},
+		"bad vm":             {base + `"branch_pokes":{"o/app":[["p","v m"]]}}`, "branch_pokes"},
+		"flag-like project":  {base + `"branch_pokes":{"o/app":[["--help","vm"]]}}`, "--help"},
+		"target of length 1": {base + `"branch_pokes":{"o/app":[["p"]]}}`, "[project, vm]"},
+		"list not a mapping": {base + `"branch_pokes":[["p","vm"]]}`, "branch_pokes"},
+		"unknown sibling":    {base + `"branch_pokez":{}}`, "branch_pokez"},
+	} {
+		_, err := loadTableText(t, tc.text)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want one containing %q", name, err, tc.want)
+		}
+	}
+}
+
+func TestLoadTableRefusesBranchPokesInOrgMode(t *testing.T) {
+	text := `{"installations":{"5":{"owner":"ekd-akd","tenant":null}},"pokes":{},` +
+		`"branch_pokes":{"ekd-akd/app":[["p","vm"]]},"org":` + orgMinimal + `}`
+	if _, err := loadTableText(t, text); err == nil || !strings.Contains(err.Error(), "branch_pokes") {
+		t.Errorf("err = %v, want one naming branch_pokes", err)
+	}
+	// An empty mapping is no configuration and stays valid next to an org section.
+	text = strings.Replace(text, `{"ekd-akd/app":[["p","vm"]]}`, `{}`, 1)
+	if _, err := loadTableText(t, text); err != nil {
+		t.Errorf("empty branch_pokes with org: %v", err)
 	}
 }
 

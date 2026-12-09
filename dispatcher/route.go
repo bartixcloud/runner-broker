@@ -14,6 +14,14 @@ import (
 // tagRefPrefix selects the v* tags that mean "a new release of an infra repo".
 const tagRefPrefix = "refs/tags/v"
 
+// mainRef is the only branch whose push can poke: exactly this ref, never a
+// prefix match, so "refs/heads/main-old" or a feature branch never converges a host.
+const mainRef = "refs/heads/main"
+
+// notAPokeReason is why a push that is neither a v* tag nor a configured main push
+// is ignored. The text predates branch pokes and is kept for log and test stability.
+const notAPokeReason = "push is not a new v* tag"
+
 // tagRefPattern is the strict semver shape a release tag must have to trigger
 // the pin workflow: vMAJOR.MINOR.PATCH with no pre-release or build metadata.
 var tagRefPattern = regexp.MustCompile(`^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$`)
@@ -51,8 +59,14 @@ func Route(event string, p Payload, t Table) Decision {
 		return *rejected
 	}
 	if event == "push" {
-		if p.Deleted || !strings.HasPrefix(p.Ref, tagRefPrefix) {
-			return Decision{Action: ActionIgnore, Reason: "push is not a new v* tag"}
+		if p.Deleted {
+			return Decision{Action: ActionIgnore, Reason: notAPokeReason}
+		}
+		if p.Ref == mainRef {
+			return routeMainPush(repo, t)
+		}
+		if !strings.HasPrefix(p.Ref, tagRefPrefix) {
+			return Decision{Action: ActionIgnore, Reason: notAPokeReason}
 		}
 		targets := t.Pokes[repo]
 		if len(targets) > 0 {
@@ -90,6 +104,20 @@ func Route(event string, p Payload, t Table) Decision {
 		return Decision{Action: ActionIgnore, Reason: event + " for the platform installation (no broker)"}
 	}
 	return Decision{Action: ActionForward, Tenant: *entry.Tenant}
+}
+
+// routeMainPush decides a push to main of an authorized repository: it pokes only
+// when that repository is explicitly listed in BranchPokes. The poke carries no
+// report: ConvergeState reads a host that applied any commit other than the pushed
+// one as red, and a branch moves on (a newer push, a pin commit), so a per-push
+// status would mostly be noise.
+func routeMainPush(repo string, t Table) Decision {
+	targets := t.BranchPokes[repo]
+	if len(targets) == 0 {
+		return Decision{Action: ActionIgnore, Reason: notAPokeReason}
+	}
+	// Cloned: the decision outlives the request in the poke goroutine.
+	return Decision{Action: ActionPoke, Targets: slices.Clone(targets)}
 }
 
 // reportFor builds the converge report for a tag push, or nil when the payload

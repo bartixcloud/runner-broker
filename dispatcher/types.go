@@ -159,10 +159,16 @@ type PinJob struct {
 }
 
 // Table is the parsed dispatcher.json: installation.id -> tenant, lower-cased
-// "<owner>/infra" -> the VMs to poke, and the optional org section.
+// "<owner>/infra" -> the VMs to poke on a v* tag, the optional "<owner>/<repo>" ->
+// VMs to poke on a push to main, and the optional org section.
 type Table struct {
 	Installations map[string]Installation `json:"installations"`
 	Pokes         map[string][]PokeTarget `json:"pokes"`
+	// BranchPokes maps a lower-cased "<owner>/<repo>" to the VMs a push to
+	// refs/heads/main of that repository converges. It is optional: absent or
+	// empty means no repository converges on a branch push (the pre-existing
+	// behaviour), so an older dispatcher.json stays valid unchanged.
+	BranchPokes map[string][]PokeTarget `json:"branch_pokes"`
 	// Org switches the instance into org mode (spec K1/K8); nil, the default and the
 	// only value the bartixcloud generator writes, leaves behaviour untouched.
 	Org *OrgConfig `json:"org"`

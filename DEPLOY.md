@@ -11,7 +11,8 @@ GitHub App webhook ─► https://hooks.example.org/github ─► host Traefik
        ├─ workflow_job ─► /run/bcx-broker/<tenant>.sock ─► bcx-broker@<tenant>
        │                    JIT runner [self-hosted, <tenant>, <tier>],
        │                    VM in the tenant's Incus project on nat-ci
-       └─ push refs/tags/v* on <owner>/infra ─► incus exec … nuk-converge (poke)
+       ├─ push refs/tags/v* on <owner>/infra ─► incus exec … nuk-converge (poke)
+       └─ push refs/heads/main on a branch_pokes repo ─► same poke, no commit status
 ```
 
 ## Files
@@ -261,6 +262,78 @@ each in `befund_datei`.
 A second token for the clone fetch (the `akd-leitstand` App) is minted with
 `bcx-appauth token --installation-id <int> --key <pem> --app-env <env file>`; with
 `--app-env` the id comes from that file only.
+
+## Converge on a push to `main` (`branch_pokes`)
+
+Hosts that follow a branch instead of signed tags (Kolbe test and shadow, via nuk on
+`kolbe-app`) get no poke from a `v*` tag, so they wait for the 6 h `nuk-converge.timer`.
+`branch_pokes` pokes them on a push to `main` of the app repo.
+
+`dispatcher.json` takes one optional top-level key, same target shape as `pokes`:
+
+```json
+"branch_pokes": {"kolbeapp-de/lernstanderfassung": [["kolbeapp-de", "kolbe-app"]]}
+```
+
+- The key is the lower-cased `<owner>/<repo>`. After the HMAC, installation and owner
+  checks, a push whose ref is exactly `refs/heads/main` (never a prefix, never a deleted
+  ref) of a listed repo runs `systemctl start nuk-converge.service` in each target VM.
+  Any other push, or a repo not listed, is ignored as before.
+- No commit status is posted for a branch poke (`ConvergeState` would read red whenever
+  the host is already on a newer commit).
+- Absent or empty means no branch pokes; an older `dispatcher.json` stays valid.
+- A repo may be in `pokes` (tag) and `branch_pokes` (main) at once; they are independent.
+- A non-empty `branch_pokes` together with an `org` section is refused at startup (org
+  mode does not read it).
+
+In `tenants.yml` the generator renders it from the tenant row; each `vm` must be a
+`vms[]` entry of that same tenant and not a `devbox`, the project is the row's
+`incus_project`, the owner is its `github.target`:
+
+```yaml
+tenants:
+  - name: kolbeapp-de
+    # ...
+    converge_on_main:
+      - {repo: lernstanderfassung, vm: kolbe-app}
+```
+
+**Rollout order matters.** The dispatcher decodes `dispatcher.json` strictly, so an
+older binary refuses a file that has `branch_pokes` and fails at startup. Deploy as
+usual (build at a pinned commit, `install.sh --check`, install), `systemctl restart
+bcx-dispatcher` (the table is read at startup; `install.sh` starts nothing), *then* add
+the key and restart again. While `infra/tenants.yml` is still the pre-bartixcloud schema
+the generator refuses it and `dispatcher.json` is written by hand: add the key there.
+
+Before relying on it, check in the GitHub App's recent deliveries that `push` events of
+`kolbeapp-de/lernstanderfassung` reach the dispatcher (a main push answers
+`202 ignored (push is not a new v* tag)` until the key is in), and after the rollout that
+one answers `202 poking 1 vm(s)` and `journalctl -u bcx-dispatcher` shows `poked
+kolbeapp-de/kolbe-app`.
+
+Limits:
+
+- A poke while a converge is still running is lost: `nuk-converge.service` is a
+  `Type=oneshot` that holds a flock, and a later `systemctl start` returns without
+  applying. A pin commit landing mid-converge of the previous push waits for the next
+  poke or the 6 h timer. Builds usually outlast a converge, so the push CI needs is
+  normally safe; a push that follows another within a converge's duration is not.
+- The generator cannot yet render this for Kolbe end to end. It still demands at least
+  one poke target for every tenant's `<owner>/infra` (C3), and `kolbeapp-de` has no
+  infra repo (its manifests live in the app repo), so a target-schema `tenants.yml`
+  with that tenant fails before `converge_on_main` is read
+  (`TestRenderStillNeedsAnInfraPokeTargetPerTenant`). Until the generator accepts a
+  tenant without an infra repo, `branch_pokes` for Kolbe is written into
+  `dispatcher.json` by hand, as above.
+- Prod releases have the same up-to-6 h latency. `promote.py` pushes a signed `v*` tag
+  on `kolbeapp-de/lernstanderfassung`, but the tag path only pokes repos in `pokes`,
+  and the generator only writes `<owner>/infra` keys there, so that repo has no entry
+  and prod converges on the timer. Candidate fix: a `pokes` entry for the app repo
+  pointing at the VM that serves prod. Verify first which VM that is (this change only
+  covers test and shadow on `kolbe-app`) and which source name its converge status
+  carries, since the tag path posts a status that goes red when the host's applied
+  commit differs from the tag's. A hand-added entry is also dropped by the next
+  generator run, so the durable fix needs a generator change (the same one as above).
 
 ## Security invariants
 
