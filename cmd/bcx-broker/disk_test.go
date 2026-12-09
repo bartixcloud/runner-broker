@@ -123,10 +123,12 @@ func TestTryReserveRefusesOnAFullPoolAndKeepsTheSlot(t *testing.T) {
 
 func TestIncusPoolFreeReadsTotalMinusUsed(t *testing.T) {
 	incusStub(t, func(c incusCall) (string, string, int) {
-		if !reflect.DeepEqual(c.argv[len(c.argv)-2:], []string{"query", "/1.0/storage-pools/default/resources"}) {
-			t.Errorf("argv = %v", c.argv)
+		// The project flag is part of every call; `incus query` would refuse it on the real host.
+		want := []string{"incus", "--project", incusProject, "storage", "show", "default", "--resources"}
+		if !reflect.DeepEqual(c.argv, want) {
+			t.Errorf("argv = %v, want %v", c.argv, want)
 		}
-		return `{"inodes":{"total":0,"used":0},"space":{"total":295279001600,"used":108099379200}}`, "", 0
+		return "space:\n  used: 108099379200\n  total: 295279001600\n", "", 0
 	})
 	got, err := incusPoolFree("default")
 	if err != nil || got != 295279001600-108099379200 {
@@ -136,9 +138,9 @@ func TestIncusPoolFreeReadsTotalMinusUsed(t *testing.T) {
 
 func TestIncusPoolFreeRefusesDoubtfulAnswers(t *testing.T) {
 	for name, body := range map[string]string{
-		"not json":     `nope`,
-		"empty":        `{}`,
-		"used > total": `{"space":{"total":10,"used":11}}`,
+		"not yaml":     "space: [",
+		"empty":        "{}",
+		"used > total": "space:\n  total: 10\n  used: 11\n",
 	} {
 		incusStub(t, func(incusCall) (string, string, int) { return body, "", 0 })
 		if _, err := incusPoolFree("default"); err == nil {

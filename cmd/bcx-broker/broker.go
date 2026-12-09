@@ -26,6 +26,8 @@ import (
 	"sync"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/bartixcloud/runner-broker/mem"
 )
 
@@ -660,20 +662,21 @@ func poolHasRoom(t string, cfg tier) bool {
 	return true
 }
 
-// incusPoolFree reads the pool's free space from incus: total - used, in bytes.
+// incusPoolFree reads the pool's free space from incus: total - used, in bytes. It goes through
+// incus() like every other call: `incus query` refuses --project, `storage show --resources` takes it.
 func incusPoolFree(pool string) (uint64, error) {
-	res := incus("query", "/1.0/storage-pools/"+pool+"/resources")
+	res := incus("storage", "show", pool, "--resources")
 	if res.exitCode != 0 {
-		return 0, fmt.Errorf("incus query pool %q failed: %s", pool, strings.TrimSpace(res.stderr))
+		return 0, fmt.Errorf("incus storage show %q failed: %s", pool, strings.TrimSpace(res.stderr))
 	}
 	var doc struct {
 		Space struct {
-			Total uint64 `json:"total"`
-			Used  uint64 `json:"used"`
-		} `json:"space"`
+			Total uint64 `yaml:"total"`
+			Used  uint64 `yaml:"used"`
+		} `yaml:"space"`
 	}
-	if err := json.Unmarshal([]byte(res.stdout), &doc); err != nil {
-		return 0, fmt.Errorf("pool %q resources are not JSON: %w", pool, err)
+	if err := yaml.Unmarshal([]byte(res.stdout), &doc); err != nil {
+		return 0, fmt.Errorf("pool %q resources are not YAML: %w", pool, err)
 	}
 	if doc.Space.Total == 0 || doc.Space.Used > doc.Space.Total {
 		return 0, fmt.Errorf("pool %q reports total=%d used=%d", pool, doc.Space.Total, doc.Space.Used)
