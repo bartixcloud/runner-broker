@@ -29,3 +29,15 @@ tiers:
     max_runners: 2
     allowlist: ["*"]
     secrets: []
+  e2e:
+    # Kolbe's E2E gate on a one-shot Hetzner server (Astrocloud project): big, parallel, gone after
+    # one job. Deleted by the runner's own poweroff + the reaper (off > 2 min, max_age, idle).
+    backend: hcloud
+    image: bcx-e2e-base   # infra hcloud/bake-ci-image.sh, newest snapshot labelled bcx-image wins
+    server_type: cpx42
+    locations: [fsn1, nbg1, hel1]
+    runner_group: e2e-ephemeral
+    max_runners: 2
+    max_age: 1h           # hard ceiling the reaper enforces regardless of GitHub
+    allowlist: ["kolbeapp-de/lernstanderfassung"]
+    secrets: []

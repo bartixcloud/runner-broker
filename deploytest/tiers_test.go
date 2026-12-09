@@ -29,6 +29,10 @@ type dTier struct {
 	CPU         dQuoted  `yaml:"cpu"`
 	Mem         dQuoted  `yaml:"mem"`
 	Disk        dQuoted  `yaml:"disk"`
+	Backend     string   `yaml:"backend"`
+	ServerType  string   `yaml:"server_type"`
+	Locations   []string `yaml:"locations"`
+	MaxAge      string   `yaml:"max_age"`
 	MaxRunners  int      `yaml:"max_runners"`
 	Allowlist   []string `yaml:"allowlist"`
 	Secrets     []string `yaml:"secrets"`
@@ -73,6 +77,17 @@ func TestShippedTiersYml(t *testing.T) {
 			Disk:        "20GiB",
 			MaxRunners:  2,
 			Allowlist:   []string{"*"},
+			Secrets:     []string{},
+		},
+		"e2e": {
+			Backend:     "hcloud",
+			Image:       "bcx-e2e-base",
+			ServerType:  "cpx42",
+			Locations:   []string{"fsn1", "nbg1", "hel1"},
+			RunnerGroup: "e2e-ephemeral",
+			MaxAge:      "1h",
+			MaxRunners:  2,
+			Allowlist:   []string{"kolbeapp-de/lernstanderfassung"},
 			Secrets:     []string{},
 		},
 	}}
