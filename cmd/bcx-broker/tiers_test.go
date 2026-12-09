@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bartixcloud/runner-broker/mem"
 )
@@ -66,10 +67,16 @@ func TestLoadTiersParsesTheRealTiersFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// build + dependabot: the infra tier was retired with its image builder.
+	// build + dependabot on Incus, e2e on Hetzner: the infra tier was retired with its image builder.
 	b, ok := tiers["build"]
-	if _, dep := tiers["dependabot"]; len(tiers) != 2 || !dep || !ok || b.MaxRunners != 4 || len(b.Allowlist) != 1 || b.Allowlist[0] != "*" || len(b.Secrets) != 0 {
+	_, dep := tiers["dependabot"]
+	e, e2e := tiers["e2e"]
+	if len(tiers) != 3 || !dep || !ok || b.MaxRunners != 4 || len(b.Allowlist) != 1 || b.Allowlist[0] != "*" || len(b.Secrets) != 0 {
 		t.Errorf("got %+v", tiers)
+	}
+	// The e2e tier must stay narrow: a wildcard hcloud tier would hand paid servers to any repo.
+	if !e2e || e.Backend != backendHcloud || !slices.Equal(e.Allowlist, []string{"kolbeapp-de/lernstanderfassung"}) || e.MaxAge != time.Hour {
+		t.Errorf("e2e tier = %+v", e)
 	}
 }
 

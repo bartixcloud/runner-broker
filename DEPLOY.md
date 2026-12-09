@@ -69,7 +69,7 @@ An hcloud tier runs one-shottable Hetzner Cloud servers instead of Incus contain
 enabled per tier with `backend: hcloud`; absent means Incus. The tier takes exactly
 `image, server_type, locations, runner_group, max_runners, allowlist, secrets` and optional
 `max_age` (Go duration, default `2h`). It must not carry Incus' `network`, `cpu` or `mem`, and
-its allowlist must not contain `*`. Example (the shipped `tiers.yml` enables it only in the
+its allowlist must not contain `*`. Example (the shipped `tiers.yml` carries the Kolbe `e2e` tier, enabled only in the
 separate rollout step):
 
 ```yaml
