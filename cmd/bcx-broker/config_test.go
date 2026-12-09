@@ -65,6 +65,7 @@ func TestLoadConfigAcceptsTheOrgShape(t *testing.T) {
 	want := Config{
 		Tenant: "alpha-org", TargetKind: "org", Target: "alpha-org", InstallationID: 42,
 		IncusProject: "alpha-org", RunnerGroupID: 1, MemFloor: 6 << 30, CapacityMem: 24 << 30,
+		DiskFloor: 25 << 30, DiskPool: "default",
 		TiersFile: "/etc/bcx-broker/tiers.yml", Socket: "/run/bcx-broker/alpha-org.sock",
 		AgeKey: "/etc/bartixcloud/age.key", SecretsAge: "/etc/bcx-broker/alpha-org.age",
 		HcloudTokenFile: "/etc/bcx-broker/alpha-org.hcloud-token",
@@ -143,6 +144,9 @@ func TestLoadConfigRejectsUnparseableNumbers(t *testing.T) {
 		{"floor G is not a unit", "BROKER_MEM_FLOOR", "6G"},
 		{"floor empty", "BROKER_MEM_FLOOR", ""},
 		{"floor negative", "BROKER_MEM_FLOOR", "-1"},
+		{"disk floor typo", "BROKER_DISK_FLOOR", "25Gib/"},
+		{"disk floor empty", "BROKER_DISK_FLOOR", ""},
+		{"disk floor negative", "BROKER_DISK_FLOOR", "-1"},
 		{"group id word", "BROKER_RUNNER_GROUP_ID", "abc"},
 		{"group id empty", "BROKER_RUNNER_GROUP_ID", ""},
 		{"group id zero", "BROKER_RUNNER_GROUP_ID", "0"},
@@ -245,5 +249,15 @@ func TestLoadConfigReportsEveryProblemAtOnce(t *testing.T) {
 		if !strings.Contains(err.Error(), v) {
 			t.Errorf("error should name %s: %v", v, err)
 		}
+	}
+}
+
+func TestLoadConfigTakesTheDiskFloorAndPoolFromTheEnvironment(t *testing.T) {
+	cfg, err := loadConfig(lookupOf(with(orgEnv(), "BROKER_DISK_FLOOR", "40GiB", "BROKER_DISK_POOL", "ci")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DiskFloor != 40<<30 || cfg.DiskPool != "ci" {
+		t.Errorf("got floor=%d pool=%q", cfg.DiskFloor, cfg.DiskPool)
 	}
 }

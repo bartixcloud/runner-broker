@@ -47,6 +47,7 @@ type tier struct {
 	RunnerGroup string
 	CPU         string
 	Mem         string
+	Disk        string // optional root disk size of an incus VM; empty = the pool's default volume size
 	MaxRunners  int
 	Allowlist   []string
 	Secrets     []string
@@ -227,6 +228,15 @@ func decodeTier(n *yaml.Node) (tier, error) {
 		if _, err := mem.ParseMemBytes(t.Mem); err != nil {
 			return tier{}, fmt.Errorf("mem: %w", err)
 		}
+		if _, ok := fields["disk"]; ok {
+			if t.Disk, err = decodeText(fields, "disk"); err != nil {
+				return tier{}, err
+			}
+			// Same reason as mem: refused once here, never per reservation.
+			if n, err := mem.ParseMemBytes(t.Disk); err != nil || n == 0 {
+				return tier{}, fmt.Errorf("disk must be a size such as 30GiB, got %q", t.Disk)
+			}
+		}
 	case backendHcloud:
 		if t.ServerType, err = decodeText(fields, "server_type"); err != nil {
 			return tier{}, err
@@ -272,7 +282,7 @@ func decodeTier(n *yaml.Node) (tier, error) {
 func tierKeys(backend backendKind) (required, optional []string) {
 	switch backend {
 	case backendIncus:
-		return incusTierKeys, nil
+		return incusTierKeys, []string{"disk"}
 	case backendHcloud:
 		return hcloudTierKeys, []string{"max_age"}
 	default:

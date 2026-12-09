@@ -28,6 +28,7 @@ type dTier struct {
 	RunnerGroup string   `yaml:"runner_group"`
 	CPU         dQuoted  `yaml:"cpu"`
 	Mem         dQuoted  `yaml:"mem"`
+	Disk        dQuoted  `yaml:"disk"`
 	MaxRunners  int      `yaml:"max_runners"`
 	Allowlist   []string `yaml:"allowlist"`
 	Secrets     []string `yaml:"secrets"`
@@ -58,6 +59,7 @@ func TestShippedTiersYml(t *testing.T) {
 			RunnerGroup: "build-ephemeral",
 			CPU:         "2",
 			Mem:         "4GiB",
+			Disk:        "30GiB",
 			MaxRunners:  4,
 			Allowlist:   []string{"*"},
 			Secrets:     []string{},
@@ -68,6 +70,7 @@ func TestShippedTiersYml(t *testing.T) {
 			RunnerGroup: "build-ephemeral",
 			CPU:         "2",
 			Mem:         "4GiB",
+			Disk:        "20GiB",
 			MaxRunners:  2,
 			Allowlist:   []string{"*"},
 			Secrets:     []string{},

@@ -45,6 +45,8 @@ var (
 	incusProject               string
 	runnerGroupDefault         int // kind=user only: repo runners join the default group
 	memFloorBytes              uint64
+	diskFloorBytes             uint64
+	diskPool                   string
 	tiersFile                  string
 	socketPath                 string
 	ageKey, secretsAge         string
@@ -628,12 +630,65 @@ func (incusBackend) Admit(t string, cfg tier, reserved int) bool {
 			t, tenant, float64(avail)/(1<<30), float64(need)/(1<<30), float64(memFloorBytes)/(1<<30), reconcileInterval)
 		return false
 	}
+	return poolHasRoom(t, cfg)
+}
+
+// poolHasRoom refuses a new runner when the storage pool would be left with less than the
+// disk floor after this runner's disk cap. The cap is what the VM may grow to, not what it
+// has used, so the check is conservative on purpose: one full pool pauses every VM on it.
+func poolHasRoom(t string, cfg tier) bool {
+	free, err := poolFreeBytes()
+	if err != nil {
+		logf("ERROR", "try_reserve(%s): cannot measure pool free space, refusing reservation: %s", t, err)
+		return false
+	}
+	var need uint64
+	if cfg.Disk != "" {
+		if need, err = mem.ParseMemBytes(cfg.Disk); err != nil {
+			logf("ERROR", "try_reserve(%s): bad disk size, refusing reservation: %s", t, err)
+			return false
+		}
+	}
+	// Two comparisons for the same wrap-around reason as the memory check.
+	if free < need || free-need < diskFloorBytes {
+		logf("WARNING", "ADMISSION REFUSED tier=%s tenant=%s: pool %s has %.1f GiB free - %.1f GiB runner disk "+
+			"would leave less than the %.1f GiB floor — the job waits for a free slot; the reconciler "+
+			"retries every %s; free pool space (docs/plans/2026-11-12-metal-disk-layout.md)",
+			t, tenant, diskPool, float64(free)/(1<<30), float64(need)/(1<<30), float64(diskFloorBytes)/(1<<30), reconcileInterval)
+		return false
+	}
 	return true
 }
 
+// incusPoolFree reads the pool's free space from incus: total - used, in bytes.
+func incusPoolFree(pool string) (uint64, error) {
+	res := incus("query", "/1.0/storage-pools/"+pool+"/resources")
+	if res.exitCode != 0 {
+		return 0, fmt.Errorf("incus query pool %q failed: %s", pool, strings.TrimSpace(res.stderr))
+	}
+	var doc struct {
+		Space struct {
+			Total uint64 `json:"total"`
+			Used  uint64 `json:"used"`
+		} `json:"space"`
+	}
+	if err := json.Unmarshal([]byte(res.stdout), &doc); err != nil {
+		return 0, fmt.Errorf("pool %q resources are not JSON: %w", pool, err)
+	}
+	if doc.Space.Total == 0 || doc.Space.Used > doc.Space.Total {
+		return 0, fmt.Errorf("pool %q reports total=%d used=%d", pool, doc.Space.Total, doc.Space.Used)
+	}
+	return doc.Space.Total - doc.Space.Used, nil
+}
+
 func (incusBackend) Launch(spec launchSpec) error {
-	res := incus("launch", spec.Config.Image, spec.Name, "--ephemeral", "--network", spec.Config.Network,
-		"-c", "limits.cpu="+spec.Config.CPU, "-c", "limits.memory="+spec.Config.Mem)
+	args := []string{"launch", spec.Config.Image, spec.Name, "--ephemeral", "--network", spec.Config.Network,
+		"-c", "limits.cpu=" + spec.Config.CPU, "-c", "limits.memory=" + spec.Config.Mem}
+	if spec.Config.Disk != "" {
+		// The size applies to the instance's own root device, not to the shared default profile.
+		args = append(args, "-d", "root,size="+spec.Config.Disk)
+	}
+	res := incus(args...)
 	if res.exitCode != 0 {
 		logf("ERROR", "launch %s failed: %s", spec.Name, strings.TrimSpace(res.stderr))
 		return errLaunchAbandoned

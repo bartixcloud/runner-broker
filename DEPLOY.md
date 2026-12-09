@@ -48,6 +48,21 @@ Secrets on metal (never in git):
 - `/etc/bartixcloud/dispatcher.env`: `BCX_WEBHOOK_SECRET=` (at least 20 characters), 0600.
 - Optional `/etc/bcx-broker/<tenant>.age`: tier secrets, age-encrypted to `/etc/bartixcloud/age.key`. Absent means none. A tier this tenant can use that needs secrets fails the broker's start.
 
+## Runner disk and the pool floor (Incus tiers)
+
+An Incus tier may carry `disk: <size>` (for example `30GiB`). It goes to `incus launch` as
+`-d root,size=<size>` on the instance's own root device, so one tier's size never touches the shared
+default profile. Without it a runner gets the pool's default volume size (10 GiB for VMs), which is
+too small for Kolbe's E2E stack (`No space left on device` while pulling images, 2026-12-09).
+
+The size is a cap, not a reservation, and one full pool pauses every VM on it (outage 2026-11-11). So
+admission also checks the pool: a new runner is refused unless the pool keeps at least
+`BROKER_DISK_FLOOR` (default `25GiB`) free after the tier's `disk`. The refusal is a `WARNING ADMISSION
+REFUSED` line like the memory one and the job waits for the reconciler. A pool that cannot be
+measured (`incus query /1.0/storage-pools/<pool>/resources`) refuses too. `BROKER_DISK_POOL` names the
+pool (default `default`). Both are broker environment variables; a value that does not parse stops
+the unit, like `BROKER_MEM_FLOOR`.
+
 ## Hetzner Cloud (`backend: hcloud`)
 
 An hcloud tier runs one-shottable Hetzner Cloud servers instead of Incus containers. It is

@@ -10,6 +10,9 @@ tiers:
     runner_group: build-ephemeral
     cpu: "2"
     mem: "4GiB"
+    # Kolbe's E2E stack (Playwright image, backend, frontend, latex, postgres) does not fit the
+    # pool's default 10 GiB VM root. A cap, not a reservation; see DEPLOY.md.
+    disk: "30GiB"
     max_runners: 4
     allowlist: ["*"]      # any repo of the tenant — untrusted PR code, JIT token only
     secrets: []           # nothing beyond the JIT token this tier ever gets
@@ -22,6 +25,7 @@ tiers:
     runner_group: build-ephemeral
     cpu: "2"
     mem: "4GiB"
+    disk: "20GiB"
     max_runners: 2
     allowlist: ["*"]
     secrets: []

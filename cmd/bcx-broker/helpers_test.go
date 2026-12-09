@@ -64,3 +64,9 @@ func lines(s string) []string {
 	}
 	return out
 }
+
+// The pool seam asks incus, which no test runs; every test starts with a pool that is never the
+// limit and a floor of zero, and the disk tests swap in their own numbers.
+func init() {
+	poolFreeBytes = func() (uint64, error) { return 1 << 60, nil }
+}
