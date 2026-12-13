@@ -105,7 +105,11 @@ type fakeWorkflows struct {
 }
 
 func (f *fakeWorkflows) Dispatch(_ context.Context, req WorkflowRequest) error {
-	f.events.add("dispatch " + req.Workflow + " " + req.Repo)
+	repo := req.Repo
+	if req.Reaktor != nil {
+		repo = req.Reaktor.Repo
+	}
+	f.events.add("dispatch " + req.Workflow + " " + repo)
 	f.mu.Lock()
 	f.reqs = append(f.reqs, req)
 	f.mu.Unlock()
@@ -121,6 +125,7 @@ type orgRig struct {
 	runner *OrgRunner
 	out    *fakeOutput
 	wf     *fakeWorkflows
+	rk     *fakeWorkflows // the reaktor target, wired only by enableReaktor
 	events *orgEvents
 	logs   *syncBuffer
 }
@@ -135,7 +140,7 @@ func newOrgRig(t *testing.T) *orgRig {
 	events := &orgEvents{}
 	log, logs := testLogger()
 	r := &orgRig{t: t, table: table, events: events, logs: logs,
-		out: &fakeOutput{events: events}, wf: &fakeWorkflows{events: events}}
+		out: &fakeOutput{events: events}, wf: &fakeWorkflows{events: events}, rk: &fakeWorkflows{events: events}}
 	r.runner = &OrgRunner{Cfg: *table.Org, Cmd: r.out, Workflows: r.wf, Log: log}
 	return r
 }
@@ -646,6 +651,83 @@ func TestOrgRunMirrorOwnEventsDispatchNothing(t *testing.T) {
 	}
 	// Backup still runs for the mirror repo.
 	if got := r.events.all(); !slices.Equal(got, []string{"sichern.sh spiegel"}) {
+		t.Errorf("events = %v", got)
+	}
+}
+
+// enableReaktor switches the reaktor on in the table and wires its dispatch fake.
+func (r *orgRig) enableReaktor() {
+	r.table.Org.Reaktor = reaktorTestOrg().Reaktor
+	r.runner.Cfg = *r.table.Org
+	r.runner.Reaktor = r.rk
+}
+
+func botPR(repo string) []byte {
+	return orgBody(repo, rkPR("opened", "dependabot[bot]", "dependabot/x", "jona"))
+}
+
+func TestOrgRunReaktorJobDispatchesAfterTheMirror(t *testing.T) {
+	rig := newOrgRig(t)
+	rig.enableReaktor()
+	rig.handle("pull_request", botPR("demo"))
+	if got := rig.events.all(); !slices.Equal(got, []string{"dispatch fakten.yml demo", "dispatch reaktor.yml demo"}) {
+		t.Fatalf("events = %v", got)
+	}
+	if len(rig.wf.reqs) != 1 || rig.wf.reqs[0].Reaktor != nil {
+		t.Errorf("the mirror target saw %+v", rig.wf.reqs)
+	}
+	if len(rig.rk.reqs) != 1 || rig.rk.reqs[0].Reaktor == nil ||
+		*rig.rk.reqs[0].Reaktor != (ReaktorInputs{Art: ReaktorPullRequest, Repo: "demo", Bezug: "12", Branch: "dependabot/x"}) {
+		t.Errorf("the reaktor target saw %+v", rig.rk.reqs)
+	}
+	if !strings.Contains(rig.logs.String(), "reaktor dispatched") {
+		t.Errorf("log = %s", rig.logs.String())
+	}
+}
+
+func TestOrgRunReaktorFailureIsLoggedAndTheMirrorStays(t *testing.T) {
+	rig := newOrgRig(t)
+	rig.enableReaktor()
+	rig.rk.err = errors.New("dispatch reaktor.yml: status 404: Not Found")
+	rig.handle("pull_request", botPR("demo"))
+	if got := rig.events.all(); !slices.Equal(got, []string{"dispatch fakten.yml demo", "dispatch reaktor.yml demo"}) {
+		t.Errorf("events = %v", got)
+	}
+	if !strings.Contains(rig.logs.String(), "reaktor dispatch failed") || !strings.Contains(rig.logs.String(), "404") {
+		t.Errorf("log = %s", rig.logs.String())
+	}
+}
+
+func TestOrgRunReaktorPanicIsContained(t *testing.T) {
+	rig := newOrgRig(t)
+	rig.enableReaktor()
+	rig.rk.boom = true
+	rig.handle("pull_request", botPR("demo"))
+	if got := rig.events.all(); !slices.Equal(got, []string{"dispatch fakten.yml demo", "dispatch reaktor.yml demo"}) {
+		t.Errorf("events = %v", got)
+	}
+	if !strings.Contains(rig.logs.String(), "org job panicked") || !strings.Contains(rig.logs.String(), "reaktor") {
+		t.Errorf("log = %s", rig.logs.String())
+	}
+}
+
+func TestOrgRunReaktorWithoutADispatcherLogsAnError(t *testing.T) {
+	rig := newOrgRig(t)
+	rig.enableReaktor()
+	rig.runner.Reaktor = nil
+	rig.handle("pull_request", botPR("demo"))
+	if got := rig.events.all(); !slices.Equal(got, []string{"dispatch fakten.yml demo"}) {
+		t.Errorf("events = %v", got)
+	}
+	if !strings.Contains(rig.logs.String(), "reaktor job without") {
+		t.Errorf("log = %s", rig.logs.String())
+	}
+}
+
+func TestOrgRunReaktorOffChangesNothingForTheMirror(t *testing.T) {
+	rig := newOrgRig(t)
+	rig.handle("pull_request", botPR("demo"))
+	if got := rig.events.all(); !slices.Equal(got, []string{"dispatch fakten.yml demo"}) {
 		t.Errorf("events = %v", got)
 	}
 }

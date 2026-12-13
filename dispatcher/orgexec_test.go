@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -112,7 +113,7 @@ func dispatchServer(t *testing.T, status int, reply string) (*GitHubWorkflowDisp
 	}))
 	t.Cleanup(ts.Close)
 	return &GitHubWorkflowDispatcher{
-		APIBase: ts.URL, SpiegelRepo: "ekd-akd/spiegel", Ref: "main",
+		APIBase: ts.URL, Repo: "ekd-akd/spiegel", Ref: "main",
 		Tokens: fakeTokens{token: "tok-secret-123"}, Client: ts.Client(),
 	}, &seen
 }
@@ -200,7 +201,7 @@ func TestWorkflowDispatchHonoursTheContext(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer ts.Close()
-	d := &GitHubWorkflowDispatcher{APIBase: ts.URL, SpiegelRepo: "ekd-akd/spiegel", Ref: "main",
+	d := &GitHubWorkflowDispatcher{APIBase: ts.URL, Repo: "ekd-akd/spiegel", Ref: "main",
 		Tokens: fakeTokens{token: "t"}, Client: ts.Client()}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
@@ -213,5 +214,116 @@ func TestWorkflowRequestBodyIsStructShaped(t *testing.T) {
 	b, err := json.Marshal(dispatchBody{Ref: "main", Inputs: &dispatchInputs{Repo: "demo"}})
 	if err != nil || string(b) != `{"ref":"main","inputs":{"repo":"demo"}}` {
 		t.Errorf("body = %s, %v", b, err)
+	}
+}
+
+const testDelivery = "2f1c0f4e-9d5a-4a6e-8a53-0e1f9b2f6c11"
+
+func reaktorDispatchServer(t *testing.T, status int, reply string) (*GitHubWorkflowDispatcher, *[]dispatchSeen) {
+	t.Helper()
+	d, seen := dispatchServer(t, status, reply)
+	d.Repo = "ekd-akd/reaktor"
+	return d, seen
+}
+
+func TestDispatchSpiegelBodyIsByteIdentical(t *testing.T) {
+	d, seen := dispatchServer(t, http.StatusNoContent, "")
+	if err := d.Dispatch(t.Context(), WorkflowRequest{Workflow: "fakten.yml", Repo: "demo"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Dispatch(t.Context(), WorkflowRequest{Workflow: "org.yml"}); err != nil {
+		t.Fatal(err)
+	}
+	if (*seen)[0].body != `{"ref":"main","inputs":{"repo":"demo"}}` || (*seen)[1].body != `{"ref":"main"}` {
+		t.Errorf("bodies = %q, %q", (*seen)[0].body, (*seen)[1].body)
+	}
+}
+
+func TestDispatchReaktorBody(t *testing.T) {
+	d, seen := reaktorDispatchServer(t, http.StatusNoContent, "")
+	in := &ReaktorInputs{Art: ReaktorPullRequest, Repo: "demo", Bezug: "12", Branch: "dependabot/npm_and_yarn/@types/node-22", Delivery: testDelivery}
+	if err := d.Dispatch(t.Context(), WorkflowRequest{Workflow: "reaktor.yml", Reaktor: in}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if len(*seen) != 1 {
+		t.Fatalf("saw %d requests", len(*seen))
+	}
+	got := (*seen)[0]
+	if got.method != "POST" || got.path != "/repos/ekd-akd/reaktor/actions/workflows/reaktor.yml/dispatches" || got.auth != "Bearer tok-secret-123" {
+		t.Errorf("request = %+v", got)
+	}
+	want := `{"ref":"main","inputs":{"art":"pull_request","repo":"demo","bezug":"12","branch":"dependabot/npm_and_yarn/@types/node-22","delivery":"` + testDelivery + `"}}`
+	if got.body != want {
+		t.Errorf("body = %s\nwant   %s", got.body, want)
+	}
+}
+
+func TestDispatchReaktorOmitsEmptyBranchAndDelivery(t *testing.T) {
+	d, seen := reaktorDispatchServer(t, http.StatusNoContent, "")
+	in := &ReaktorInputs{Art: ReaktorIssues, Repo: "demo", Bezug: "7", Delivery: "not-a-uuid"}
+	if err := d.Dispatch(t.Context(), WorkflowRequest{Workflow: "reaktor.yml", Reaktor: in}); err != nil {
+		t.Fatal(err)
+	}
+	if got := (*seen)[0].body; got != `{"ref":"main","inputs":{"art":"issues","repo":"demo","bezug":"7"}}` {
+		t.Errorf("body = %s", got)
+	}
+}
+
+func TestDispatchReaktorHasAtMostTenStringInputs(t *testing.T) {
+	d, seen := reaktorDispatchServer(t, http.StatusNoContent, "")
+	in := &ReaktorInputs{Art: ReaktorWorkflowRun, Repo: "demo", Bezug: "5000000001", Branch: "main", Delivery: testDelivery}
+	if err := d.Dispatch(t.Context(), WorkflowRequest{Workflow: "reaktor.yml", Reaktor: in}); err != nil {
+		t.Fatal(err)
+	}
+	var body struct {
+		Inputs map[string]string `json:"inputs"`
+	}
+	if err := json.Unmarshal([]byte((*seen)[0].body), &body); err != nil {
+		t.Fatalf("inputs are not all strings: %v", err)
+	}
+	if n := len(body.Inputs); n == 0 || n > 10 {
+		t.Errorf("%d inputs", n)
+	}
+}
+
+func TestDispatchReaktorRefusesBadInputs(t *testing.T) {
+	d, seen := reaktorDispatchServer(t, http.StatusNoContent, "")
+	ok := ReaktorInputs{Art: ReaktorPullRequest, Repo: "demo", Bezug: "12"}
+	for name, req := range map[string]WorkflowRequest{
+		"repo traversal": {Workflow: "reaktor.yml", Reaktor: &ReaktorInputs{Art: ok.Art, Repo: "../x", Bezug: "12"}},
+		"bezug junk":     {Workflow: "reaktor.yml", Reaktor: &ReaktorInputs{Art: ok.Art, Repo: "demo", Bezug: "1;2"}},
+		"art unknown":    {Workflow: "reaktor.yml", Reaktor: &ReaktorInputs{Art: "push", Repo: "demo", Bezug: "12"}},
+		"workflow path":  {Workflow: "a/b.yml", Reaktor: &ok},
+		"both targets":   {Workflow: "reaktor.yml", Repo: "demo", Reaktor: &ok},
+	} {
+		if err := d.Dispatch(t.Context(), req); err == nil {
+			t.Errorf("%s: dispatched", name)
+		}
+	}
+	if len(*seen) != 0 {
+		t.Errorf("%d requests left the process", len(*seen))
+	}
+}
+
+func TestDispatchReaktorErrorsCarryNoTokenAndAreClipped(t *testing.T) {
+	in := &ReaktorInputs{Art: ReaktorIssues, Repo: "demo", Bezug: "7"}
+	for _, tc := range []struct {
+		status int
+		reply  string
+	}{
+		{http.StatusNotFound, `{"message":"Not Found","echo":"tok-secret-123"}`},
+		{http.StatusUnprocessableEntity, strings.Repeat("tok-secret-123 ", 1000)},
+	} {
+		d, _ := reaktorDispatchServer(t, tc.status, tc.reply)
+		err := d.Dispatch(t.Context(), WorkflowRequest{Workflow: "reaktor.yml", Reaktor: in})
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprint(tc.status)) {
+			t.Fatalf("status %d: err = %v", tc.status, err)
+		}
+		if strings.Contains(err.Error(), "tok-secret-123") {
+			t.Errorf("status %d: the token leaked into the error: %v", tc.status, err)
+		}
+		if len(err.Error()) > dispatchErrBodyLimit+100 {
+			t.Errorf("status %d: error is %d bytes, want it clipped", tc.status, len(err.Error()))
+		}
 	}
 }

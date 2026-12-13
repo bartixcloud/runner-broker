@@ -42,7 +42,10 @@ type OrgRunner struct {
 	Cfg       OrgConfig
 	Cmd       OutputRunner
 	Workflows WorkflowDispatcher
-	Log       *slog.Logger
+	// Reaktor dispatches reaktor.yml; nil when the reaktor is off. A plan that still
+	// carries the reaktor job logs an error instead of dispatching.
+	Reaktor WorkflowDispatcher
+	Log     *slog.Logger
 	// Notify, when set, is told about every finding right after it is recorded.
 	Notify Notifier
 
@@ -100,6 +103,8 @@ func (o *OrgRunner) runJob(ctx context.Context, job OrgJob, plan OrgPlan, st *ru
 		o.dispatch(ctx, plan, WorkflowRequest{Workflow: o.Cfg.SpiegelWorkflow, Repo: plan.Repo})
 	case OrgJobSpiegelOrg:
 		o.dispatch(ctx, plan, WorkflowRequest{Workflow: o.Cfg.SpiegelOrgWorkflow})
+	case OrgJobReaktor:
+		o.dispatchReaktor(ctx, plan)
 	default: // orgJobUnset, orgJobCount and anything out of range fail loudly, never silently
 		o.Log.Error("unhandled org job", "job", job.String(), "event", clip(plan.Event, logFieldLimit))
 	}
@@ -254,6 +259,25 @@ func (o *OrgRunner) dispatch(ctx context.Context, plan OrgPlan, req WorkflowRequ
 		return
 	}
 	o.Log.Info("mirror dispatched", "workflow", req.Workflow, "repo", plan.Repo)
+}
+
+// dispatchReaktor starts reaktor.yml for the plan. Like the mirror dispatch a failure is
+// only logged: GitHub does not redeliver the event, the hourly pass picks the case up.
+func (o *OrgRunner) dispatchReaktor(ctx context.Context, plan OrgPlan) {
+	if o.Reaktor == nil || o.Cfg.Reaktor == nil || plan.Reaktor == nil {
+		o.Log.Error("reaktor job without a dispatcher, config or inputs", "event", clip(plan.Event, logFieldLimit), "repo", plan.Repo)
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultDispatchTime)
+	defer cancel()
+	req := WorkflowRequest{Workflow: o.Cfg.Reaktor.Workflow, Reaktor: plan.Reaktor}
+	if err := o.Reaktor.Dispatch(ctx, req); err != nil {
+		o.Log.Error("reaktor dispatch failed", "workflow", req.Workflow, "art", string(plan.Reaktor.Art),
+			"repo", plan.Repo, "bezug", plan.Reaktor.Bezug, "err", clip(err.Error(), dispatchErrBodyLimit+100))
+		return
+	}
+	o.Log.Info("reaktor dispatched", "workflow", req.Workflow, "art", string(plan.Reaktor.Art),
+		"repo", plan.Repo, "bezug", plan.Reaktor.Bezug)
 }
 
 // write appends the findings as JSON lines in a single write call, so lines of

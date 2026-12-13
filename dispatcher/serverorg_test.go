@@ -226,3 +226,40 @@ func TestOrgModeIsOffWithoutAnOrgSection(t *testing.T) {
 		t.Errorf("got %d %q", code, msg)
 	}
 }
+
+func TestOrgServerPassesTheDeliveryIdToTheReaktor(t *testing.T) {
+	h, rig := newOrgHarness(t, func(_ *Server, r *orgRig) { r.enableReaktor() })
+	body := botPR("demo")
+	for delivery, want := range map[string]string{testDelivery: testDelivery, "d-1": ""} {
+		hdr := signedHeaders(t, "pull_request", body)
+		hdr["X-GitHub-Delivery"] = delivery
+		if code, _, _ := h.do("POST", "/github", strings.NewReader(string(body)), hdr); code != 202 {
+			t.Fatalf("code = %d", code)
+		}
+		h.srv.Wait()
+		reqs := rig.rk.reqs
+		if got := reqs[len(reqs)-1].Reaktor; got == nil || got.Delivery != want {
+			t.Errorf("delivery %q: reaktor inputs = %+v, want Delivery %q", delivery, got, want)
+		}
+	}
+	if len(rig.rk.reqs) != 2 {
+		t.Errorf("a garbage delivery id must not stop the dispatch: %d dispatches", len(rig.rk.reqs))
+	}
+}
+
+func TestOrgServerAnswers202ForReaktorEventsAndRunsThemInTheBackground(t *testing.T) {
+	h, rig := newOrgHarness(t, func(_ *Server, r *orgRig) { r.enableReaktor() })
+	code, msg := h.post("issues", string(orgBody("demo", rkIssue("opened", "reaktor", "jona"))))
+	if code != 202 || msg != "org: 1 job(s)" {
+		t.Fatalf("got %d %q, want 202 org: 1 job(s)", code, msg)
+	}
+	h.srv.Wait()
+	if got := rig.events.all(); !slices.Equal(got, []string{"dispatch reaktor.yml demo"}) {
+		t.Errorf("events = %v", got)
+	}
+	// Its own comments are ignored with a reason, still 202.
+	code, msg = h.post("issue_comment", string(orgBody("demo", rkIssue("created", "reaktor", "akd-reaktor[bot]"))))
+	if code != 202 || !strings.HasPrefix(msg, "ignored") || !strings.Contains(msg, "loop protection") {
+		t.Errorf("own comment: got %d %q", code, msg)
+	}
+}

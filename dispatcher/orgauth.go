@@ -76,7 +76,7 @@ func NewOrgServer(cfg Config, table Table, auth OrgAuth, log *slog.Logger) (*Ser
 		Cfg: *table.Org,
 		Cmd: ExecOutputRunner{},
 		Workflows: &GitHubWorkflowDispatcher{
-			APIBase: appauth.GHAPI, SpiegelRepo: table.Org.SpiegelRepo, Ref: table.Org.SpiegelRef, Tokens: tokens,
+			APIBase: appauth.GHAPI, Repo: table.Org.SpiegelRepo, Ref: table.Org.SpiegelRef, Tokens: tokens,
 		},
 		Log: srv.Log,
 	}
