@@ -221,6 +221,13 @@ func reaktorAnlass(event string, body []byte, f orgFields, repoFull string, o Or
 		return ReaktorInputs{}, "repository is archived"
 	}
 	repoFull = strings.ToLower(repoFull)
+	if repoFull == "" {
+		// No full_name in the payload: judge the name under the org's owner, never as "unknown".
+		repoFull = strings.ToLower(o.Owner + "/" + f.repoName)
+	}
+	if _, name, _ := strings.Cut(repoFull, "/"); !strings.EqualFold(name, f.repoName) {
+		return ReaktorInputs{}, "repository name and full_name disagree"
+	}
 	switch art {
 	case ReaktorWorkflowRun, ReaktorCheckSuite:
 		if repoFull == cfg.fullName() {

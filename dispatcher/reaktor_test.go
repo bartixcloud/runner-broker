@@ -560,3 +560,23 @@ func TestReaktorSamplePayloadsFromTestdata(t *testing.T) {
 		wantForward(t, tc.file, got, reason, tc.want)
 	}
 }
+
+// The loop protection compares repository names; a payload whose full_name is missing
+// or disagrees with repository.name must not slip past it.
+func TestReaktorRepoIdentityFailsClosed(t *testing.T) {
+	o := reaktorTestOrg()
+	loop := rkRun("completed", "main", `"failure"`, "jona")
+	// No full_name at all (authorize hands over ""): the name is judged under the org's owner.
+	got, reason := anlass("workflow_run", "", rkBody("reaktor", false, loop), o)
+	wantIgnore(t, "reaktor repo without full_name", got, reason)
+	got, reason = anlass("workflow_run", "", rkBody("spiegel", false, loop), o)
+	wantIgnore(t, "mirror repo without full_name", got, reason)
+	if got, reason := anlass("workflow_run", "", rkBody("demo", false, loop), o); reason != "" {
+		t.Errorf("an ordinary repo without full_name: %+v %q", got, reason)
+	}
+	// full_name and name disagree.
+	got, reason = anlass("workflow_run", "ekd-akd/demo", rkBody("reaktor", false, loop), o)
+	wantIgnore(t, "full_name demo, name reaktor", got, reason)
+	got, reason = anlass("workflow_run", "ekd-akd/reaktor", rkBody("demo", false, loop), o)
+	wantIgnore(t, "full_name reaktor, name demo", got, reason)
+}
