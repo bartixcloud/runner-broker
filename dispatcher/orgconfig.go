@@ -69,6 +69,8 @@ type OrgConfig struct {
 	// SicherungTimeout bounds one sichern.sh run, ResticTimeout one restic-sichern.sh run.
 	SicherungTimeout time.Duration
 	ResticTimeout    time.Duration
+	// Reaktor is the second dispatch target (spec reaktor 5.2/5.3); nil switches it off.
+	Reaktor *ReaktorConfig
 }
 
 // spiegelFullName is the lower-cased "<owner>/<name>" Route compares payloads against.
@@ -89,6 +91,15 @@ type orgWire struct {
 	Schwellen           *schwellenWire   `json:"schwellen"`
 	SicherungTimeout    *json.RawMessage `json:"sicherung_timeout"`
 	ResticTimeout       *json.RawMessage `json:"restic_timeout"`
+
+	ReaktorRepo           *string   `json:"reaktor_repo"`
+	ReaktorInstallation   *int      `json:"reaktor_installation"`
+	ReaktorBotLogin       *string   `json:"reaktor_bot_login"`
+	ReaktorWorkflow       *string   `json:"reaktor_workflow"`
+	ReaktorRef            *string   `json:"reaktor_ref"`
+	ReaktorIssueLabel     *string   `json:"reaktor_issue_label"`
+	ReaktorAutoren        *[]string `json:"reaktor_autoren"`
+	ReaktorBranchPraefixe *[]string `json:"reaktor_branch_praefixe"`
 }
 
 type schwellenWire struct {
@@ -159,7 +170,10 @@ func (w orgWire) resolve() (OrgConfig, error) {
 	if cfg.SicherungTimeout, err = durationField("sicherung_timeout", w.SicherungTimeout, defaultSicherungTimeout); err != nil {
 		return cfg, err
 	}
-	cfg.ResticTimeout, err = durationField("restic_timeout", w.ResticTimeout, defaultResticTimeout)
+	if cfg.ResticTimeout, err = durationField("restic_timeout", w.ResticTimeout, defaultResticTimeout); err != nil {
+		return cfg, err
+	}
+	cfg.Reaktor, err = w.resolveReaktor(cfg.Owner, cfg.SpiegelRepo)
 	return cfg, err
 }
 
