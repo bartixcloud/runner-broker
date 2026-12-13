@@ -275,6 +275,29 @@ func checkTierSecrets(tiers map[string]tier, secrets map[string]string) error {
 // bare word is skipped rather than stored under a bogus name.
 var secretLineRe = regexp.MustCompile(`^(\w+)\s*[:=]\s*(.*)$`)
 
+// loadSecretsFromEnv is the tier-secret source of a broker that runs in a
+// container: the secrets are in its environment (from the sops file the
+// deployment loads), not in an age file. Only the names a usable tier declares
+// are read, and a missing or empty one stops the start — a runner with a blank
+// credential must never launch. Values never enter an error.
+func loadSecretsFromEnv(tiers map[string]tier, lookup func(string) (string, bool)) (map[string]string, error) {
+	secrets := map[string]string{}
+	for name, t := range tiers {
+		if !tierIsUsable(name, tiers, "") {
+			continue
+		}
+		for _, k := range t.Secrets {
+			if v, ok := lookup(k); ok && v != "" {
+				secrets[k] = v
+			}
+		}
+	}
+	if unmet := unmetTierSecrets(tiers, secrets, ""); len(unmet) > 0 {
+		return nil, fmt.Errorf("tier(s) %v need secret(s) not present in the environment", unmet)
+	}
+	return secrets, nil
+}
+
 // loadSecrets decrypts this tenant's tier credentials in-memory only. A missing
 // file means no tier secrets; checkTierSecrets decides whether that is
 // acceptable.
@@ -554,7 +577,15 @@ var errLaunchAbandoned = errors.New("launch abandoned")
 
 // backends is the one implementation per kind. A var so tests can swap a fake
 // host and prove the broker calls the seam rather than Incus.
-var backends = map[backendKind]backend{backendIncus: incusBackend{}, backendHcloud: hcloudBackend{}}
+var backends = map[backendKind]backend{backendIncus: incusBackend{}, backendHcloud: hcloudBackend{}, backendDocker: dockerBackendUnwired{}}
+
+// dockerBackendUnwired stands in for the docker backend until Task 3 wires it.
+type dockerBackendUnwired struct{}
+
+func (dockerBackendUnwired) Running(string) ([]string, error) { panic("docker backend not wired") }
+func (dockerBackendUnwired) Admit(string, tier, int) bool     { panic("docker backend not wired") }
+func (dockerBackendUnwired) Launch(launchSpec) error          { panic("docker backend not wired") }
+func (dockerBackendUnwired) Delete(string) error              { panic("docker backend not wired") }
 
 // backendOf resolves a tier's backend. The switch is exhaustive: a kind added
 // without an implementation must fail loudly, not fall back to Incus.
@@ -570,6 +601,12 @@ func backendOf(kind backendKind) backend {
 		b, ok := backends[kind]
 		if !ok {
 			panic("backend seam has no hcloud implementation")
+		}
+		return b
+	case backendDocker:
+		b, ok := backends[kind]
+		if !ok {
+			panic("backend seam has no docker implementation")
 		}
 		return b
 	default:
