@@ -32,7 +32,7 @@ func TestRepoRegisteredTierPostsToRepoPathWithRepoToken(t *testing.T) {
 	f, tiers := repoEnv(t)
 	calls := dockerSpawnGH(t)
 	srv := &server{tokens: fakeTokens{token: "org-tok"}, repoTokens: fakeTokens{token: "repo-tok"}, tiers: tiers, secrets: map[string]string{}}
-	srv.safeSpawn(7, "akd-agent", "ekd-akd/reaktor")
+	srv.safeSpawnRun(7, 6, "akd-agent", "ekd-akd/reaktor")
 
 	posts := mintCalls(*calls)
 	if len(posts) != 1 || posts[0].path != "/repos/ekd-akd/reaktor/actions/runners/generate-jitconfig" || posts[0].token != "repo-tok" {
@@ -49,7 +49,8 @@ func TestRepoRegisteredTierPostsToRepoPathWithRepoToken(t *testing.T) {
 		if strings.HasSuffix(c.path, "/runner-groups") {
 			t.Error("a repo tier must not look up a runner group")
 		}
-		if c.token == "org-tok" {
+		// The org token may read the run for the gate; it must never register or delete.
+		if c.token == "org-tok" && (c.method == "POST" || c.method == "DELETE") {
 			t.Errorf("the org token touched a repo registration: %v", c)
 		}
 	}
@@ -81,7 +82,7 @@ func TestRepoTierWithoutRepoTokenFailsClosed(t *testing.T) {
 	f, tiers := repoEnv(t)
 	calls := dockerSpawnGH(t)
 	srv := &server{tokens: fakeTokens{token: "org-tok"}, tiers: tiers, secrets: map[string]string{}}
-	srv.safeSpawn(7, "akd-agent", "ekd-akd/reaktor")
+	srv.safeSpawnRun(7, 6, "akd-agent", "ekd-akd/reaktor")
 	if len(*calls) != 0 || f.createCount() != 0 {
 		t.Errorf("a repo tier started without its token: gh=%v creates=%d", ghPaths(*calls), f.createCount())
 	}
@@ -190,7 +191,7 @@ func TestDeleteRunnerAfterFailedLaunchUsesRepoPathAndToken(t *testing.T) {
 	f.createErr = errDaemonDown
 	calls := dockerSpawnGH(t)
 	srv := &server{tokens: fakeTokens{token: "org-tok"}, repoTokens: fakeTokens{token: "repo-tok"}, tiers: tiers, secrets: map[string]string{}}
-	srv.safeSpawn(7, "akd-agent", "ekd-akd/reaktor")
+	srv.safeSpawnRun(7, 6, "akd-agent", "ekd-akd/reaktor")
 	last := (*calls)[len(*calls)-1]
 	if last.method != "DELETE" || last.path != "/repos/ekd-akd/reaktor/actions/runners/321" || last.token != "repo-tok" {
 		t.Errorf("last call = %+v", last)

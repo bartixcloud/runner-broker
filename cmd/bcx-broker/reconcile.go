@@ -395,7 +395,7 @@ func (s *server) reconcileOnce(ctx context.Context, token string) {
 			}
 			logf("INFO", "reconcile: tier %s has %d queued job(s) and %d idle runner(s) — spawning for job %d (%s)", t, len(queued), idle[t], j.ID, j.Repo)
 			short--
-			s.track(func() { s.safeSpawn(j.ID, t, j.Repo) })
+			s.track(func() { s.safeSpawnRun(j.ID, j.RunID, t, j.Repo) })
 		}
 	}
 }

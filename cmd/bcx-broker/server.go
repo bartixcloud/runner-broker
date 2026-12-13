@@ -176,7 +176,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// org would fill the journal.
 		writeReply(w, http.StatusAccepted, "ignored (no tier label)")
 	case actionSpawn:
-		h.srv.track(func() { h.srv.safeSpawn(jobID, dec.tier, repoFullName) })
+		h.srv.track(func() { h.srv.safeSpawnRun(jobID, runID, dec.tier, repoFullName) })
 		writeReply(w, http.StatusAccepted, "spawning")
 	case actionDeny:
 		h.deny(w, dec, jobID, runID, labels, repoFullName)
@@ -250,6 +250,10 @@ func (h *handler) deny(w http.ResponseWriter, dec decideResult, jobID, runID int
 		// cannot reach any other, so there is nothing to cancel.
 		logf("WARNING", "DENY job %d repo=%q tier=%s: not a registered repo of %s", jobID, repoFullName, dec.tier, target)
 		writeReply(w, http.StatusAccepted, "denied (not registered)")
+	case reasonRunNotAllowed:
+		logf("WARNING", "DENY job %d repo=%q tier=%s: run not allowed", jobID, repoFullName, dec.tier)
+		h.srv.track(func() { h.srv.safeCancel(runID, repoFullName) })
+		writeReply(w, http.StatusAccepted, "denied (run not allowed)")
 	case reasonNotEntitled:
 		logf("WARNING", "DENY job %d repo=%q tier=%s: not entitled", jobID, repoFullName, dec.tier)
 		h.srv.track(func() { h.srv.safeCancel(runID, repoFullName) })
@@ -268,6 +272,13 @@ func (h *handler) deny(w http.ResponseWriter, dec decideResult, jobID, runID int
 // never gets two VMs. A broker goroutine must never die silently or take the
 // process with it.
 func (s *server) safeSpawn(jobID int, t, repoFullName string) {
+	s.safeSpawnRun(jobID, 0, t, repoFullName)
+}
+
+// safeSpawnRun is safeSpawn for a job whose run id is known, which a gated tier
+// needs: the gate judges the run, not the repo. The order is the point: claim,
+// token check, gate, and only then the reservation, the mint and any secret file.
+func (s *server) safeSpawnRun(jobID, runID int, t, repoFullName string) {
 	defer func() {
 		if r := recover(); r != nil {
 			logf("ERROR", "spawn failed for job %d: %q", jobID, fmt.Sprint(r))
@@ -278,10 +289,32 @@ func (s *server) safeSpawn(jobID int, t, repoFullName string) {
 		return
 	}
 	defer unclaimJob(jobID)
-	src, err := s.tokenFor(s.tiers[t])
+	cfg := s.tiers[t]
+	src, err := s.tokenFor(cfg)
 	if err != nil {
 		logf("ERROR", "spawn for job %d: %v", jobID, err)
 		return
+	}
+	if cfg.RunGate != gateNone {
+		orgToken, err := s.tokens.Get()
+		if err != nil {
+			logf("ERROR", "run gate for job %d: %v", jobID, err)
+			return
+		}
+		verdict, why := runGate(orgToken, cfg, repoFullName, runID)
+		switch verdict {
+		case gateAdmit:
+		case gateReject:
+			logf("WARNING", "DENY job %d repo=%q tier=%s: run gate: %s", jobID, repoFullName, t, gateReason(why))
+			cancelJob(orgToken, repoFullName, runID)
+			return
+		case gateUnknown:
+			// Neither start nor cancel: the reconciler asks again in one interval.
+			logf("WARNING", "job %d repo=%q tier=%s: run gate could not decide (%s) — retrying on the next reconcile", jobID, repoFullName, t, gateReason(why))
+			return
+		default:
+			panic(fmt.Sprintf("unknown gate verdict %d", verdict))
+		}
 	}
 	token, err := src.Get()
 	if err != nil {

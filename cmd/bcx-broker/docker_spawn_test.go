@@ -8,6 +8,12 @@ import (
 func dockerSpawnGH(t *testing.T) *[]ghCall {
 	t.Helper()
 	return ghStub(t, func(c ghCall) ([]byte, error) {
+		switch {
+		case c.method == "GET" && strings.Contains(c.path, "/actions/runs/"):
+			return gateRunJSON("workflow_dispatch", "main", "ekd-akd/reaktor", "ekd-akd/reaktor"), nil
+		case c.method == "GET" && c.path == "/repos/ekd-akd/reaktor":
+			return []byte(`{"default_branch":"main"}`), nil
+		}
 		if strings.HasSuffix(c.path, "/runner-groups") {
 			return groupsReply(t, "Default", 1), nil
 		}

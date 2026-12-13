@@ -918,6 +918,10 @@ func cancelJob(token, repoFullName string, runID int) {
 	}
 	if _, err := gh("POST", fmt.Sprintf("/repos/%s/actions/runs/%d/cancel", repoFullName, runID), token, nil); err != nil {
 		logf("ERROR", "cancel failed for run %d (%q): %v", runID, repoFullName, err)
+		var he *httpError
+		if errors.As(err, &he) && he.code == http.StatusForbidden {
+			logf("ERROR", "cancel of run %d was refused: the broker App lacks the Actions: write permission, so denied runs stay queued", runID)
+		}
 	}
 }
 
@@ -1015,6 +1019,7 @@ const (
 	reasonWrongOwner      denyReason = "wrong_owner"      // another owner's run: NOT cancelled
 	reasonNotRegistered   denyReason = "not_registered"   // user tenant, repo not in repos: NOT cancelled
 	reasonNotEntitled     denyReason = "not_entitled"     // right owner, allowlist says no (cancelled)
+	reasonRunNotAllowed   denyReason = "run_not_allowed"  // the tier's run gate rejected the run (cancelled)
 )
 
 // decideResult is the outcome of decideJobAction.
