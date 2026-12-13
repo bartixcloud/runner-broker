@@ -27,6 +27,26 @@ type fakeDockerAPI struct {
 	onCreate                              func(docker.CreateRequest) error // runs under mu
 	peak                                  int
 	nextID                                int
+
+	// probe support: Wait returns exitCode (or waitErr), Logs returns logOut.
+	exitCode int
+	waitErr  error
+	logErr   error
+	logOut   []byte
+	waited   []string
+}
+
+func (f *fakeDockerAPI) Wait(_ context.Context, id string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.waited = append(f.waited, id)
+	return f.exitCode, f.waitErr
+}
+
+func (f *fakeDockerAPI) Logs(context.Context, string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.logOut, f.logErr
 }
 
 func (f *fakeDockerAPI) Ping(context.Context) error {
@@ -158,6 +178,15 @@ var errDaemonDown = errors.New("cannot connect to the docker daemon")
 // tests exercise the same parser as production.
 func dockerTiers(t *testing.T) map[string]tier {
 	t.Helper()
+	tiers, err := loadTierYAML(t, dockerTiersDoc())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tiers
+}
+
+// dockerTiersDoc is the tiers.yml text behind dockerTiers.
+func dockerTiersDoc() string {
 	akd := akdTierFields()
 	akd["runner_group"] = "Default"
 	agent := map[string]string{
@@ -172,13 +201,7 @@ func dockerTiers(t *testing.T) map[string]tier {
 		"secret_files": `[{secret: REAKTOR_APP_KEY_B64, path: /run/secrets/akd-reaktor.pem, decode: base64}]`,
 		"env":          `["HTTPS_PROXY=http://runner-proxy:3128", "REAKTOR_SCHLUESSEL_PFAD=/run/secrets/akd-reaktor.pem"]`,
 	}
-	doc := dockerTierYAML("akd", akd) +
+	return dockerTierYAML("akd", akd) +
 		strings.TrimPrefix(dockerTierYAML("akd-agent", agent), "tiers:\n") +
 		strings.TrimPrefix(dockerTierYAML("akd-reaktor", reaktor), "tiers:\n")
-	tiers, err := loadTierYAML(t, doc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// ekd-akd/reaktor is the allowlist default of dockerTierYAML.
-	return tiers
 }

@@ -251,3 +251,56 @@ func TestNewDefaultSocket(t *testing.T) {
 		t.Errorf("default socket = %q", New("").socketPath)
 	}
 }
+
+func frame(stream byte, text string) []byte {
+	n := len(text)
+	return append([]byte{stream, 0, 0, 0, byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}, text...)
+}
+
+func TestWaitReturnsTheExitCode(t *testing.T) {
+	c := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/"+APIVersion+"/containers/abc123/wait" || r.URL.Query().Get("condition") != "not-running" {
+			t.Errorf("%s %s", r.Method, r.URL.RequestURI())
+		}
+		_, _ = w.Write([]byte(`{"StatusCode":3}`))
+	})
+	code, err := c.Wait(context.Background(), "abc123")
+	if err != nil || code != 3 {
+		t.Errorf("got (%d, %v)", code, err)
+	}
+}
+
+func TestWaitWithoutStatusCodeIsAnError(t *testing.T) {
+	c := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{}`)) })
+	if _, err := c.Wait(context.Background(), "abc123"); err == nil {
+		t.Error("an exit code of 0 must not be invented from an empty reply")
+	}
+}
+
+func TestLogsDemuxesBothStreamsInOrder(t *testing.T) {
+	c := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("stdout") != "1" || r.URL.Query().Get("stderr") != "1" {
+			t.Errorf("query = %v", r.URL.Query())
+		}
+		_, _ = w.Write(append(frame(1, "out1\n"), frame(2, "err1\n")...))
+	})
+	got, err := c.Logs(context.Background(), "abc123")
+	if err != nil || string(got) != "out1\nerr1\n" {
+		t.Errorf("got (%q, %v)", got, err)
+	}
+}
+
+func TestDemuxRejectsMalformedStreams(t *testing.T) {
+	for name, raw := range map[string][]byte{
+		"plain text": []byte("hello world, not framed"),
+		"truncated":  frame(1, "abcdef")[:10],
+		"short":      {1, 0, 0},
+	} {
+		if _, err := demuxLogs(raw); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if out, err := demuxLogs(nil); err != nil || len(out) != 0 {
+		t.Errorf("empty stream: (%q, %v)", out, err)
+	}
+}

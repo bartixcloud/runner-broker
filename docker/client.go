@@ -47,6 +47,7 @@ var nameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 type Client struct {
 	socketPath string
 	http       *http.Client
+	long       *http.Client // no overall timeout: for calls that wait on a container
 }
 
 // New returns a client for the daemon at socketPath; "" means DefaultSocket.
@@ -61,7 +62,11 @@ func New(socketPath string) *Client {
 		},
 		DisableKeepAlives: true,
 	}
-	return &Client{socketPath: socketPath, http: &http.Client{Transport: tr, Timeout: CallTimeout}}
+	return &Client{
+		socketPath: socketPath,
+		http:       &http.Client{Transport: tr, Timeout: CallTimeout},
+		long:       &http.Client{Transport: tr},
+	}
 }
 
 // APIError is a non-2xx daemon reply.
@@ -119,6 +124,10 @@ type Container struct {
 // do sends one request and returns the status and the bounded body. A non-2xx
 // status is an *APIError except where the caller listed it in tolerated.
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body []byte, tolerated ...int) ([]byte, int, error) {
+	return c.send(ctx, c.http, method, path, query, body, tolerated...)
+}
+
+func (c *Client) send(ctx context.Context, hc *http.Client, method, path string, query url.Values, body []byte, tolerated ...int) ([]byte, int, error) {
 	u := "http://docker/" + APIVersion + path
 	if path == "/_ping" {
 		u = "http://docker" + path
@@ -137,7 +146,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.http.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("docker %s %s: %w", method, path, err)
 	}
@@ -267,4 +276,55 @@ func (c *Client) Remove(ctx context.Context, id string, force bool) error {
 	}
 	_, _, err := c.do(ctx, http.MethodDelete, "/containers/"+id, q, nil, http.StatusNotFound)
 	return err
+}
+
+// Wait blocks until the container has stopped and returns its exit code. The
+// caller's context is the only deadline.
+func (c *Client) Wait(ctx context.Context, id string) (int, error) {
+	if !nameRe.MatchString(id) {
+		return 0, fmt.Errorf("docker wait: %q is not a valid container id", id)
+	}
+	data, _, err := c.send(ctx, c.long, http.MethodPost, "/containers/"+id+"/wait", url.Values{"condition": {"not-running"}}, nil)
+	if err != nil {
+		return 0, err
+	}
+	var reply struct {
+		StatusCode *int `json:"StatusCode"`
+	}
+	if err := json.Unmarshal(data, &reply); err != nil || reply.StatusCode == nil {
+		return 0, errors.New("docker wait: reply has no StatusCode")
+	}
+	return *reply.StatusCode, nil
+}
+
+// Logs returns the container's stdout and stderr, interleaved in write order,
+// for a container created without a TTY (the daemon then frames each chunk).
+func (c *Client) Logs(ctx context.Context, id string) ([]byte, error) {
+	if !nameRe.MatchString(id) {
+		return nil, fmt.Errorf("docker logs: %q is not a valid container id", id)
+	}
+	data, _, err := c.do(ctx, http.MethodGet, "/containers/"+id+"/logs", url.Values{"stdout": {"1"}, "stderr": {"1"}}, nil)
+	if err != nil {
+		return nil, err
+	}
+	return demuxLogs(data)
+}
+
+// demuxLogs strips the 8-byte frame headers ([stream,0,0,0,size big-endian]) of
+// the daemon's multiplexed log stream. A stream that is not framed is an error,
+// never passed through as if it were output.
+func demuxLogs(raw []byte) ([]byte, error) {
+	var out []byte
+	for len(raw) > 0 {
+		if len(raw) < 8 || raw[0] > 2 || raw[1] != 0 || raw[2] != 0 || raw[3] != 0 {
+			return nil, errors.New("docker logs: malformed log stream")
+		}
+		n := int(raw[4])<<24 | int(raw[5])<<16 | int(raw[6])<<8 | int(raw[7])
+		if n < 0 || len(raw)-8 < n {
+			return nil, errors.New("docker logs: truncated log frame")
+		}
+		out = append(out, raw[8:8+n]...)
+		raw = raw[8+n:]
+	}
+	return out, nil
 }

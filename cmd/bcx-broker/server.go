@@ -586,5 +586,8 @@ func realMain() int {
 
 func main() {
 	log.SetFlags(log.LstdFlags)
+	if len(os.Args) > 1 && os.Args[1] == "probe" {
+		os.Exit(probeMain(os.Args[2:], os.LookupEnv, os.Stdout, os.Stderr))
+	}
 	os.Exit(realMain())
 }
