@@ -21,6 +21,7 @@ type backendKind int
 const (
 	backendIncus backendKind = iota
 	backendHcloud
+	backendDocker
 )
 
 func (b backendKind) String() string {
@@ -29,6 +30,8 @@ func (b backendKind) String() string {
 		return "incus"
 	case backendHcloud:
 		return "hcloud"
+	case backendDocker:
+		return "docker"
 	default:
 		return "unknown"
 	}
@@ -51,10 +54,131 @@ type tier struct {
 	MaxRunners  int
 	Allowlist   []string
 	Secrets     []string
+
+	// Docker-only fields. Zero for the other backends.
+	User        string
+	Mounts      []string // "host:target[:ro]", validated by mountAllowed for an untrusted tier
+	Env         []string // "NAME=value"; never a secret, a secret reaches the container as a file
+	Entrypoint  []string
+	Cmd         []string
+	Trusted     bool // may mount the socket and the nuklaut paths; may never hold secrets (decodeDockerTier)
+	MemLimit    bool // mem is also a cgroup limit; false = mem is only the documented ceiling
+	PidsLimit   int
+	MemBytes    int64 // mem, parsed once at load
+	AdmitMem    int64 // bytes that must be free at start; mem is only the ceiling
+	CPUNano     int64 // 0 = no cpu limit
+	SecretFiles []secretFile
+	RegisterAt  registerKind
+	RunGate     gateKind
+}
+
+// decodeKind says how a secret's stored value becomes the bytes of its file.
+type decodeKind int
+
+const (
+	decodeNone decodeKind = iota
+	decodeBase64
+)
+
+func (d decodeKind) String() string {
+	switch d {
+	case decodeNone:
+		return "none"
+	case decodeBase64:
+		return "base64"
+	default:
+		return "unknown"
+	}
+}
+
+func parseDecodeKind(s string) (decodeKind, error) {
+	switch s {
+	case "none":
+		return decodeNone, nil
+	case "base64":
+		return decodeBase64, nil
+	default:
+		return 0, fmt.Errorf("decode must be %q or %q, got %q", decodeNone, decodeBase64, s)
+	}
+}
+
+// registerKind is where a tier's JIT runners register: the org (a runner group)
+// or one repo (the free plan has no groups).
+type registerKind int
+
+const (
+	registerOrg registerKind = iota
+	registerRepo
+)
+
+func (r registerKind) String() string {
+	switch r {
+	case registerOrg:
+		return "org"
+	case registerRepo:
+		return "repo"
+	default:
+		return "unknown"
+	}
+}
+
+func parseRegisterKind(s string) (registerKind, error) {
+	switch s {
+	case "org":
+		return registerOrg, nil
+	case "repo":
+		return registerRepo, nil
+	default:
+		return 0, fmt.Errorf("register_at must be %q or %q, got %q", registerOrg, registerRepo, s)
+	}
+}
+
+// gateKind is the run admission a tier applies before it starts anything. New
+// kinds (the CI profiles) are further values, not a rewrite.
+type gateKind int
+
+const (
+	gateNone gateKind = iota
+	gateDefaultBranchManual
+)
+
+func (g gateKind) String() string {
+	switch g {
+	case gateNone:
+		return "none"
+	case gateDefaultBranchManual:
+		return "default-branch-manual"
+	default:
+		return "unknown"
+	}
+}
+
+func parseGateKind(s string) (gateKind, error) {
+	switch s {
+	case "none":
+		return gateNone, nil
+	case "default-branch-manual":
+		return gateDefaultBranchManual, nil
+	default:
+		return 0, fmt.Errorf("run_gate must be %q or %q, got %q", gateNone, gateDefaultBranchManual, s)
+	}
+}
+
+// secretFile places one tier secret at a path inside the container.
+type secretFile struct {
+	Secret string
+	Path   string
+	Decode decodeKind
 }
 
 var incusTierKeys = []string{"image", "network", "runner_group", "cpu", "mem", "max_runners", "allowlist", "secrets"}
 var hcloudTierKeys = []string{"image", "server_type", "locations", "runner_group", "max_runners", "allowlist", "secrets"}
+
+// runner_group is required exactly when the tier registers at the org, so it is
+// optional here and checked in decodeDockerTier.
+var dockerTierKeys = []string{"image", "network", "mem", "admit_mem", "max_runners", "allowlist", "secrets", "user"}
+var dockerOptionalKeys = []string{"runner_group", "mounts", "env", "entrypoint", "cmd", "trusted", "mem_limit",
+	"pids_limit", "max_age", "cpu", "secret_files", "register_at", "run_gate"}
 
 // hcloudMaxAgeDefault is the reaper's hard ceiling when a tier omits max_age.
 const hcloudMaxAgeDefault = 2 * time.Hour
@@ -247,11 +371,17 @@ func decodeTier(n *yaml.Node) (tier, error) {
 		if t.MaxAge, err = decodeMaxAge(fields); err != nil {
 			return tier{}, err
 		}
+	case backendDocker:
+		if err := decodeDockerTier(&t, fields); err != nil {
+			return tier{}, err
+		}
 	default:
 		panic(fmt.Sprintf("unknown tier backend %d", backend))
 	}
-	if t.RunnerGroup, err = decodeText(fields, "runner_group"); err != nil {
-		return tier{}, err
+	if backend != backendDocker {
+		if t.RunnerGroup, err = decodeText(fields, "runner_group"); err != nil {
+			return tier{}, err
+		}
 	}
 	// The tag check matters: yaml.v3 would otherwise truncate 4.5 into an int.
 	maxRunners := fields["max_runners"]
@@ -275,6 +405,11 @@ func decodeTier(n *yaml.Node) (tier, error) {
 		return tier{}, errors.New("secrets must be a list of strings")
 	}
 	t.Allowlist, t.Secrets = allow, secrets
+	if backend == backendDocker {
+		if err := validateDockerTier(t); err != nil {
+			return tier{}, err
+		}
+	}
 	return t, nil
 }
 
@@ -285,6 +420,8 @@ func tierKeys(backend backendKind) (required, optional []string) {
 		return incusTierKeys, []string{"disk"}
 	case backendHcloud:
 		return hcloudTierKeys, []string{"max_age"}
+	case backendDocker:
+		return dockerTierKeys, dockerOptionalKeys
 	default:
 		panic(fmt.Sprintf("unknown tier backend %d", backend))
 	}
@@ -341,8 +478,10 @@ func decodeBackend(fields map[string]yaml.Node) (backendKind, error) {
 		return backendIncus, nil
 	case "hcloud":
 		return backendHcloud, nil
+	case "docker":
+		return backendDocker, nil
 	default:
-		return 0, fmt.Errorf("backend must be %q or %q, got %q", backendIncus.String(), backendHcloud.String(), string(s))
+		return 0, fmt.Errorf("backend must be %q, %q or %q, got %q", backendIncus.String(), backendHcloud.String(), backendDocker.String(), string(s))
 	}
 }
 

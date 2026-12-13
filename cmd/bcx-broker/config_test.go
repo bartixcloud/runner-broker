@@ -68,7 +68,7 @@ func TestLoadConfigAcceptsTheOrgShape(t *testing.T) {
 		DiskFloor: 25 << 30, DiskPool: "default",
 		TiersFile: "/etc/bcx-broker/tiers.yml", Socket: "/run/bcx-broker/alpha-org.sock",
 		AgeKey: "/etc/bartixcloud/age.key", SecretsAge: "/etc/bcx-broker/alpha-org.age",
-		HcloudTokenFile: "/etc/bcx-broker/alpha-org.hcloud-token",
+		HcloudTokenFile: "/etc/bcx-broker/alpha-org.hcloud-token", DockerSocket: "/var/run/docker.sock",
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("got  %+v\nwant %+v", cfg, want)
@@ -175,8 +175,7 @@ func TestLoadConfigHasNoSilentFallbackForScopeAndSocket(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		{"project unset", without(orgEnv(), "BROKER_INCUS_PROJECT"), "BROKER_INCUS_PROJECT"},
-		{"project empty", with(orgEnv(), "BROKER_INCUS_PROJECT", ""), "BROKER_INCUS_PROJECT"},
+		// project unset/empty: only an incus tier needs it, see checkIncusProject (config_docker_test.go).
 		{"project leading dash would parse as a flag", with(orgEnv(), "BROKER_INCUS_PROJECT", "-x"), "BROKER_INCUS_PROJECT"},
 		{"project with a space", with(orgEnv(), "BROKER_INCUS_PROJECT", "a b"), "BROKER_INCUS_PROJECT"},
 		{"project with a slash", with(orgEnv(), "BROKER_INCUS_PROJECT", "a/b"), "BROKER_INCUS_PROJECT"},
@@ -202,7 +201,7 @@ func TestTenantIdentityHasNoDefaults(t *testing.T) {
 	if err == nil {
 		t.Fatalf("an empty environment produced a config: %+v", cfg)
 	}
-	for _, v := range []string{"BROKER_TENANT", "BROKER_TARGET", "BROKER_INSTALLATION_ID", "BROKER_INCUS_PROJECT", "BROKER_SOCKET"} {
+	for _, v := range []string{"BROKER_TENANT", "BROKER_TARGET", "BROKER_INSTALLATION_ID", "BROKER_SOCKET"} {
 		if !strings.Contains(err.Error(), v) {
 			t.Errorf("error should name %s: %v", v, err)
 		}

@@ -51,10 +51,30 @@ var (
 
 // server holds the per-broker state the handler reads.
 type server struct {
-	tokens  tokenSource
-	tiers   map[string]tier
-	secrets map[string]string
-	wg      sync.WaitGroup // spawn and cancel goroutines in flight
+	tokens tokenSource // the broker App's installation token: org registration, listing, cancel
+	// repoTokens is the second App's token, used only to register and delete
+	// repo-registered runners. Nil when no tier registers at a repo.
+	repoTokens tokenSource
+	tiers      map[string]tier
+	secrets    map[string]string
+	wg         sync.WaitGroup // spawn and cancel goroutines in flight
+}
+
+// tokenFor is the token that registers runners for t. A repo tier without the
+// second App's token is an error: the org token is never a substitute, it has no
+// business registering (or holding the right to register) at that repo.
+func (s *server) tokenFor(t tier) (tokenSource, error) {
+	switch t.RegisterAt {
+	case registerOrg:
+		return s.tokens, nil
+	case registerRepo:
+		if s.repoTokens == nil {
+			return nil, errors.New("tier registers at a repo but no repo App token is configured")
+		}
+		return s.repoTokens, nil
+	default:
+		panic(fmt.Sprintf("unknown register kind %d", t.RegisterAt))
+	}
 }
 
 // track runs f on a goroutine that shutdown waits for, so a SIGTERM between
@@ -156,7 +176,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// org would fill the journal.
 		writeReply(w, http.StatusAccepted, "ignored (no tier label)")
 	case actionSpawn:
-		h.srv.track(func() { h.srv.safeSpawn(jobID, dec.tier, repoFullName) })
+		h.srv.track(func() { h.srv.safeSpawnRun(jobID, runID, dec.tier, repoFullName) })
 		writeReply(w, http.StatusAccepted, "spawning")
 	case actionDeny:
 		h.deny(w, dec, jobID, runID, labels, repoFullName)
@@ -230,6 +250,10 @@ func (h *handler) deny(w http.ResponseWriter, dec decideResult, jobID, runID int
 		// cannot reach any other, so there is nothing to cancel.
 		logf("WARNING", "DENY job %d repo=%q tier=%s: not a registered repo of %s", jobID, repoFullName, dec.tier, target)
 		writeReply(w, http.StatusAccepted, "denied (not registered)")
+	case reasonRunNotAllowed:
+		logf("WARNING", "DENY job %d repo=%q tier=%s: run not allowed", jobID, repoFullName, dec.tier)
+		h.srv.track(func() { h.srv.safeCancel(runID, repoFullName) })
+		writeReply(w, http.StatusAccepted, "denied (run not allowed)")
 	case reasonNotEntitled:
 		logf("WARNING", "DENY job %d repo=%q tier=%s: not entitled", jobID, repoFullName, dec.tier)
 		h.srv.track(func() { h.srv.safeCancel(runID, repoFullName) })
@@ -248,6 +272,13 @@ func (h *handler) deny(w http.ResponseWriter, dec decideResult, jobID, runID int
 // never gets two VMs. A broker goroutine must never die silently or take the
 // process with it.
 func (s *server) safeSpawn(jobID int, t, repoFullName string) {
+	s.safeSpawnRun(jobID, 0, t, repoFullName)
+}
+
+// safeSpawnRun is safeSpawn for a job whose run id is known, which a gated tier
+// needs: the gate judges the run, not the repo. The order is the point: claim,
+// token check, gate, and only then the reservation, the mint and any secret file.
+func (s *server) safeSpawnRun(jobID, runID int, t, repoFullName string) {
 	defer func() {
 		if r := recover(); r != nil {
 			logf("ERROR", "spawn failed for job %d: %q", jobID, fmt.Sprint(r))
@@ -258,7 +289,34 @@ func (s *server) safeSpawn(jobID int, t, repoFullName string) {
 		return
 	}
 	defer unclaimJob(jobID)
-	token, err := s.tokens.Get()
+	cfg := s.tiers[t]
+	src, err := s.tokenFor(cfg)
+	if err != nil {
+		logf("ERROR", "spawn for job %d: %v", jobID, err)
+		return
+	}
+	if cfg.RunGate != gateNone {
+		orgToken, err := s.tokens.Get()
+		if err != nil {
+			logf("ERROR", "run gate for job %d: %v", jobID, err)
+			return
+		}
+		verdict, why := runGate(orgToken, cfg, repoFullName, runID)
+		switch verdict {
+		case gateAdmit:
+		case gateReject:
+			logf("WARNING", "DENY job %d repo=%q tier=%s: run gate: %s", jobID, repoFullName, t, gateReason(why))
+			cancelJob(orgToken, repoFullName, runID)
+			return
+		case gateUnknown:
+			// Neither start nor cancel: the reconciler asks again in one interval.
+			logf("WARNING", "job %d repo=%q tier=%s: run gate could not decide (%s) — retrying on the next reconcile", jobID, repoFullName, t, gateReason(why))
+			return
+		default:
+			panic(fmt.Sprintf("unknown gate verdict %d", verdict))
+		}
+	}
+	token, err := src.Get()
 	if err != nil {
 		logf("ERROR", "github api error spawning for job %d: %v", jobID, err)
 		return
@@ -364,6 +422,39 @@ func makeTokens() (tokenSource, error) {
 	return tokens, nil
 }
 
+// Seams for the second (repo) App, like appIDFunc and newInstallationTokens.
+var (
+	repoAppIDFunc = appauth.AppIDFromFile
+	newRepoTokens = func(appID string, instID int, keyPath string) tokenSource {
+		return appauth.NewInstallationToken(appID, instID, keyPath)
+	}
+)
+
+// makeRepoTokens is the second App's token source, proven at start like makeTokens
+// and then proven again against every repo a tier registers at: a token that cannot
+// list that repo's runners lacks the installation or administration rights, and a
+// repo tier must never start without a working token.
+func makeRepoTokens(cfg Config, tiers map[string]tier) (tokenSource, error) {
+	fail := func(err error) (tokenSource, error) {
+		return nil, fmt.Errorf("cannot use the repo App (installation %d): %w", cfg.RepoInstallationID, err)
+	}
+	appID, err := repoAppIDFunc(cfg.RepoAppEnv)
+	if err != nil {
+		return fail(err)
+	}
+	tokens := newRepoTokens(appID, cfg.RepoInstallationID, cfg.RepoAppKey)
+	token, err := tokens.Get()
+	if err != nil {
+		return fail(err)
+	}
+	for _, repo := range repoTierRepos(tiers) {
+		if _, err := gh("GET", "/repos/"+repo+"/actions/runners?per_page=1", token, nil); err != nil {
+			return fail(fmt.Errorf("repo %s: %w (needs the installation on that repo and Administration permission)", repo, err))
+		}
+	}
+	return tokens, nil
+}
+
 // run starts the broker and serves until ctx is cancelled (SIGTERM), then
 // drains: it stops accepting, lets in-flight requests and spawn/cancel work
 // finish within drainTimeout, and returns nil on a clean shutdown. Closing the
@@ -378,12 +469,32 @@ func run(ctx context.Context, lookup func(string) (string, bool)) error {
 	if err != nil {
 		return err
 	}
-	secrets, err := loadSecrets()
+	if err := checkIncusProject(cfg, tiers); err != nil {
+		return err
+	}
+	if err := checkRepoTiers(cfg, tiers); err != nil {
+		return err
+	}
+	var secrets map[string]string
+	if cfg.SecretsFromEnv {
+		secrets, err = loadSecretsFromEnv(tiers, lookup)
+	} else {
+		secrets, err = loadSecrets()
+	}
 	if err != nil {
 		return err
 	}
 	if err := checkTierSecrets(tiers, secrets); err != nil {
 		return err
+	}
+	dockerClient, err := loadDockerClient(cfg, tiers)
+	if err != nil {
+		return err
+	}
+	if dockerClient != nil {
+		dockerAPI = dockerClient
+	} else {
+		dockerAPI = nil
 	}
 	hcloudClient, err := loadHcloudClient(cfg, tiers)
 	if err != nil {
@@ -398,6 +509,12 @@ func run(ctx context.Context, lookup func(string) (string, bool)) error {
 	if err != nil {
 		return err
 	}
+	var repoTokens tokenSource
+	if len(repoTierRepos(tiers)) > 0 {
+		if repoTokens, err = makeRepoTokens(cfg, tiers); err != nil {
+			return err
+		}
+	}
 	orphans, err := runningRunnersAll(tiers)
 	if err != nil {
 		return err
@@ -408,7 +525,8 @@ func run(ctx context.Context, lookup func(string) (string, bool)) error {
 	}
 	logf("INFO", "reconcile-on-start: %d existing ci-* instance(s): %s", len(orphans), existing)
 
-	srv := &server{tokens: tokens, tiers: tiers, secrets: secrets}
+	sweepOrphanedDirs()
+	srv := &server{tokens: tokens, repoTokens: repoTokens, tiers: tiers, secrets: secrets}
 	httpd, listener, err := bindSocket(socketPath, &handler{srv: srv})
 	if err != nil {
 		return err
@@ -468,5 +586,8 @@ func realMain() int {
 
 func main() {
 	log.SetFlags(log.LstdFlags)
+	if len(os.Args) > 1 && os.Args[1] == "probe" {
+		os.Exit(probeMain(os.Args[2:], os.LookupEnv, os.Stdout, os.Stderr))
+	}
 	os.Exit(realMain())
 }

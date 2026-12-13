@@ -47,6 +47,7 @@ var (
 	incusProject               string
 	runnerGroupDefault         int // kind=user only: repo runners join the default group
 	memFloorBytes              uint64
+	maxTotalRunners            int // hard ceiling over all tiers; 0 = off
 	diskFloorBytes             uint64
 	diskPool                   string
 	tiersFile                  string
@@ -133,6 +134,27 @@ func targetPath(repoFullName string) (string, error) {
 		return "/repos/" + repoFullName, nil
 	default:
 		return "", fmt.Errorf("unknown BROKER_TARGET_KIND %q", targetKind)
+	}
+}
+
+// targetPathFor is targetPath per tier: an org-registered tier registers where
+// the broker always did, a repo-registered tier at exactly the one repo its
+// allowlist names. A repo outside that allowlist, or one of another owner, is an
+// error: the second App's token must not be usable anywhere else.
+func targetPathFor(t tier, repoFullName string) (string, error) {
+	switch t.RegisterAt {
+	case registerOrg:
+		return targetPath(repoFullName)
+	case registerRepo:
+		if len(t.Allowlist) != 1 || t.Allowlist[0] != repoFullName || !repoNameRe.MatchString(repoFullName) {
+			return "", fmt.Errorf("%q is not the repo this tier registers at", repoFullName)
+		}
+		if ownerOf(repoFullName) != tenantOwner {
+			return "", fmt.Errorf("%q is not owned by %s", repoFullName, target)
+		}
+		return "/repos/" + repoFullName, nil
+	default:
+		panic(fmt.Sprintf("unknown register kind %d", t.RegisterAt))
 	}
 }
 
@@ -275,6 +297,29 @@ func checkTierSecrets(tiers map[string]tier, secrets map[string]string) error {
 // bare word is skipped rather than stored under a bogus name.
 var secretLineRe = regexp.MustCompile(`^(\w+)\s*[:=]\s*(.*)$`)
 
+// loadSecretsFromEnv is the tier-secret source of a broker that runs in a
+// container: the secrets are in its environment (from the sops file the
+// deployment loads), not in an age file. Only the names a usable tier declares
+// are read, and a missing or empty one stops the start — a runner with a blank
+// credential must never launch. Values never enter an error.
+func loadSecretsFromEnv(tiers map[string]tier, lookup func(string) (string, bool)) (map[string]string, error) {
+	secrets := map[string]string{}
+	for name, t := range tiers {
+		if !tierIsUsable(name, tiers, "") {
+			continue
+		}
+		for _, k := range t.Secrets {
+			if v, ok := lookup(k); ok && v != "" {
+				secrets[k] = v
+			}
+		}
+	}
+	if unmet := unmetTierSecrets(tiers, secrets, ""); len(unmet) > 0 {
+		return nil, fmt.Errorf("tier(s) %v need secret(s) not present in the environment", unmet)
+	}
+	return secrets, nil
+}
+
 // loadSecrets decrypts this tenant's tier credentials in-memory only. A missing
 // file means no tier secrets; checkTierSecrets decides whether that is
 // acceptable.
@@ -395,6 +440,19 @@ func runnerGroupID(token, groupName string) (int, error) {
 	return 0, fmt.Errorf("runner group %q not found in org %s", groupName, target)
 }
 
+// runnerGroupIDFor is the group a tier's runners join. A repo runner has no
+// group (the free plan has only Default), so no API call is made for it.
+func runnerGroupIDFor(token string, t tier) (int, error) {
+	switch t.RegisterAt {
+	case registerOrg:
+		return runnerGroupID(token, t.RunnerGroup)
+	case registerRepo:
+		return runnerGroupDefault, nil
+	default:
+		panic(fmt.Sprintf("unknown register kind %d", t.RegisterAt))
+	}
+}
+
 // runnerGroupsReply is the part of GET /orgs/{org}/actions/runner-groups the
 // broker reads. A missing field decodes to its zero value, so callers validate.
 type runnerGroupsReply struct {
@@ -431,11 +489,11 @@ func mintJitconfig(token, name, t string, tiers map[string]tier, repoFullName st
 // mintRunner is mintJitconfig plus GitHub's runner id, which spawn needs to
 // delete the registration when the VM never comes up.
 func mintRunner(token, name, t string, tiers map[string]tier, repoFullName string) (string, int, error) {
-	groupID, err := runnerGroupID(token, tiers[t].RunnerGroup)
+	groupID, err := runnerGroupIDFor(token, tiers[t])
 	if err != nil {
 		return "", 0, err
 	}
-	path, err := targetPath(repoFullName)
+	path, err := targetPathFor(tiers[t], repoFullName)
 	if err != nil {
 		return "", 0, err
 	}
@@ -472,10 +530,16 @@ func mintRunner(token, name, t string, tiers map[string]tier, repoFullName strin
 // leaked registration is reaped by GitHub's offline-runner cleanup, not allowed
 // to fail the job twice.
 func deleteRunner(token, repoFullName string, id int) {
+	deleteRunnerFor(token, tier{}, repoFullName, id)
+}
+
+// deleteRunnerFor is deleteRunner at the path and with the token of t's
+// registration kind: a repo runner is deleted at its repo, with the repo token.
+func deleteRunnerFor(token string, t tier, repoFullName string, id int) {
 	if id < 1 {
 		return
 	}
-	path, err := targetPath(repoFullName)
+	path, err := targetPathFor(t, repoFullName)
 	if err != nil {
 		logf("ERROR", "runner cleanup skipped for id %d: %v", id, err)
 		return
@@ -554,7 +618,7 @@ var errLaunchAbandoned = errors.New("launch abandoned")
 
 // backends is the one implementation per kind. A var so tests can swap a fake
 // host and prove the broker calls the seam rather than Incus.
-var backends = map[backendKind]backend{backendIncus: incusBackend{}, backendHcloud: hcloudBackend{}}
+var backends = map[backendKind]backend{backendIncus: incusBackend{}, backendHcloud: hcloudBackend{}, backendDocker: dockerBackend{}}
 
 // backendOf resolves a tier's backend. The switch is exhaustive: a kind added
 // without an implementation must fail loudly, not fall back to Incus.
@@ -570,6 +634,12 @@ func backendOf(kind backendKind) backend {
 		b, ok := backends[kind]
 		if !ok {
 			panic("backend seam has no hcloud implementation")
+		}
+		return b
+	case backendDocker:
+		b, ok := backends[kind]
+		if !ok {
+			panic("backend seam has no docker implementation")
 		}
 		return b
 	default:
@@ -727,9 +797,10 @@ func runningRunnersAll(tiers map[string]tier) ([]string, error) {
 	var names []string
 	seen := make(map[backendKind]struct{}, len(tiers))
 	for name, cfg := range tiers {
-		// An hcloud tier this tenant cannot use has no token (config.go), so it
+		// An hcloud tier this tenant cannot use has no token (config.go), and a docker tier of
+		// another owner has no client, so such a tier
 		// must not force a list the tenant is not allowed to make.
-		if cfg.Backend == backendHcloud && !tierIsUsable(name, tiers, "") {
+		if (cfg.Backend == backendHcloud || cfg.Backend == backendDocker) && !tierIsUsable(name, tiers, "") {
 			continue
 		}
 		if _, ok := seen[cfg.Backend]; ok {
@@ -753,11 +824,40 @@ func tryReserve(t string, tiers map[string]tier) bool {
 	launchLock.Lock()
 	defer launchLock.Unlock()
 
+	// The ceiling comes first and is checked under the same lock as the tier's
+	// own admission, so two jobs of the same moment cannot both take the last slot.
+	all := 0
+	for _, n := range reserved {
+		all += n
+	}
+	if capped, err := totalCapReached(tiers, all); err != nil {
+		logf("ERROR", "try_reserve(%s): cannot count runners for the total ceiling, refusing reservation: %s", t, err)
+		return false
+	} else if capped {
+		logf("WARNING", "ADMISSION REFUSED total tier=%s tenant=%s: the ceiling of %d runners over all tiers is reached — "+
+			"the job waits for a free slot; the reconciler retries every %s", t, tenant, maxTotalRunners, reconcileInterval)
+		return false
+	}
+
 	if !backendOf(cfg.Backend).Admit(t, cfg, reserved[t]) {
 		return false
 	}
 	reserved[t]++
 	return true
+}
+
+// totalCapReached reports whether every slot under BROKER_MAX_TOTAL is taken by
+// a running runner of any tier or a reservation in flight (reservedAll). The
+// caller holds launchLock. Not being able to list is an error, never "none".
+func totalCapReached(tiers map[string]tier, reservedAll int) (bool, error) {
+	if maxTotalRunners == 0 {
+		return false, nil
+	}
+	names, err := runningRunnersAll(tiers)
+	if err != nil {
+		return false, err
+	}
+	return len(names)+reservedAll >= maxTotalRunners, nil
 }
 
 func releaseReservation(t string) {
@@ -849,6 +949,10 @@ func cancelJob(token, repoFullName string, runID int) {
 	}
 	if _, err := gh("POST", fmt.Sprintf("/repos/%s/actions/runs/%d/cancel", repoFullName, runID), token, nil); err != nil {
 		logf("ERROR", "cancel failed for run %d (%q): %v", runID, repoFullName, err)
+		var he *httpError
+		if errors.As(err, &he) && he.code == http.StatusForbidden {
+			logf("ERROR", "cancel of run %d was refused: the broker App lacks the Actions: write permission, so denied runs stay queued", runID)
+		}
 	}
 }
 
@@ -878,13 +982,14 @@ func spawn(token string, jobID int, t string, tiers map[string]tier, secrets map
 		return "", err
 	}
 	// hcloud has no ephemeral flag: an explicit delete is the lifecycle. If the
-	// VM is never created after the mint, remove its registration too. Incus
-	// keeps its old behaviour.
+	// VM is never created after the mint, remove its registration too; a docker
+	// container that never starts leaves the same unused registration behind.
+	// Incus keeps its old behaviour.
 	launched := false
-	if cfg.Backend == backendHcloud {
+	if cfg.Backend == backendHcloud || cfg.Backend == backendDocker {
 		defer func() {
 			if !launched {
-				deleteRunner(token, repoFullName, runnerID)
+				deleteRunnerFor(token, cfg, repoFullName, runnerID)
 			}
 		}()
 	}
@@ -893,7 +998,7 @@ func spawn(token string, jobID int, t string, tiers map[string]tier, secrets map
 	}
 	if cfg.Backend == backendHcloud {
 		spec.Remint = func(newName string) (string, error) {
-			deleteRunner(token, repoFullName, runnerID)
+			deleteRunnerFor(token, cfg, repoFullName, runnerID)
 			newJIT, newID, err := mintRunner(token, newName, t, tiers, repoFullName)
 			if err != nil {
 				return "", err
@@ -945,6 +1050,7 @@ const (
 	reasonWrongOwner      denyReason = "wrong_owner"      // another owner's run: NOT cancelled
 	reasonNotRegistered   denyReason = "not_registered"   // user tenant, repo not in repos: NOT cancelled
 	reasonNotEntitled     denyReason = "not_entitled"     // right owner, allowlist says no (cancelled)
+	reasonRunNotAllowed   denyReason = "run_not_allowed"  // the tier's run gate rejected the run (cancelled)
 )
 
 // decideResult is the outcome of decideJobAction.

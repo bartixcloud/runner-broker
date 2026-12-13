@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -36,6 +37,15 @@ type Config struct {
 	AgeKey          string
 	SecretsAge      string
 	HcloudTokenFile string
+	MaxTotal        int    // hard ceiling over every tier's running runners; 0 = no ceiling
+	DockerSocket    string // the daemon socket of the docker backend
+	SecretsFromEnv  bool   // tier secrets come from the environment, not the age file
+
+	// The second GitHub App, which registers repo-level runners (free plan: no
+	// runner groups). All three are set together or not at all.
+	RepoInstallationID int
+	RepoAppEnv         string
+	RepoAppKey         string
 }
 
 // projectRe keeps BROKER_INCUS_PROJECT a plain name: a leading dash would be
@@ -101,9 +111,49 @@ func loadConfig(lookup func(string) (string, bool)) (Config, error) {
 		cfg.InstallationID = n
 	}
 
-	cfg.IncusProject = required("BROKER_INCUS_PROJECT")
-	if cfg.IncusProject != "" && !projectRe.MatchString(cfg.IncusProject) {
-		fail("BROKER_INCUS_PROJECT=%q is not a valid project name", cfg.IncusProject)
+	// Only a usable incus tier needs the project; checkIncusProject says so once
+	// the tiers are loaded. A value that is set must still be a plain name.
+	cfg.IncusProject = get("BROKER_INCUS_PROJECT", "")
+	if v, ok := lookup("BROKER_INCUS_PROJECT"); ok && v != "" && !projectRe.MatchString(v) {
+		fail("BROKER_INCUS_PROJECT=%q is not a valid project name", v)
+	}
+
+	// An unset ceiling is "off"; a set one that does not parse (or is 0) stops
+	// the unit, because a ceiling that silently becomes 0 would be no ceiling.
+	if v, ok := lookup("BROKER_MAX_TOTAL"); ok {
+		if n, err := parsePositiveInt(v); err != nil {
+			fail("BROKER_MAX_TOTAL must be a positive integer, got %q", v)
+		} else {
+			cfg.MaxTotal = n
+		}
+	}
+	repoID, hasRepoID := lookup("BROKER_REPO_INSTALLATION_ID")
+	cfg.RepoAppEnv = get("BROKER_REPO_APP_ENV", "")
+	cfg.RepoAppKey = get("BROKER_REPO_APP_KEY", "")
+	if hasRepoID || cfg.RepoAppEnv != "" || cfg.RepoAppKey != "" {
+		if n, err := parsePositiveInt(repoID); err != nil {
+			fail("BROKER_REPO_INSTALLATION_ID must be a positive integer, got %q", repoID)
+		} else {
+			cfg.RepoInstallationID = n
+		}
+		for name, v := range map[string]string{"BROKER_REPO_APP_ENV": cfg.RepoAppEnv, "BROKER_REPO_APP_KEY": cfg.RepoAppKey} {
+			if !filepath.IsAbs(v) {
+				fail("%s must be an absolute path, got %q", name, v)
+			}
+		}
+	}
+	cfg.DockerSocket = get("BROKER_DOCKER_SOCKET", "/var/run/docker.sock")
+	if !filepath.IsAbs(cfg.DockerSocket) {
+		fail("BROKER_DOCKER_SOCKET=%q must be an absolute path", cfg.DockerSocket)
+	}
+	if v, ok := lookup("BROKER_SECRETS_FROM_ENV"); ok {
+		switch v {
+		case "1":
+			cfg.SecretsFromEnv = true
+		case "0":
+		default:
+			fail("BROKER_SECRETS_FROM_ENV must be 1 or 0, got %q", v)
+		}
 	}
 
 	cfg.Socket = required("BROKER_SOCKET")
@@ -143,6 +193,54 @@ func loadConfig(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, errors.Join(errs...)
 	}
 	return cfg, nil
+}
+
+// checkIncusProject refuses a broker that has an incus tier it can use but no
+// project to run it in: an empty --project is incus's default project, which is
+// another tenant's. A broker with docker or hcloud tiers only needs none.
+func checkIncusProject(cfg Config, tiers map[string]tier) error {
+	if cfg.IncusProject != "" {
+		return nil
+	}
+	for name, t := range tiers {
+		if t.Backend == backendIncus && tierIsUsable(name, tiers, ownerOf(cfg.Target)) {
+			return fmt.Errorf("BROKER_INCUS_PROJECT is required: tier %q runs on incus", name)
+		}
+	}
+	return nil
+}
+
+// repoTierRepos lists, sorted and without duplicates, the repos that
+// repo-registered tiers register at.
+func repoTierRepos(tiers map[string]tier) []string {
+	var out []string
+	for _, t := range tiers {
+		if t.RegisterAt == registerRepo && len(t.Allowlist) == 1 && !slices.Contains(out, t.Allowlist[0]) {
+			out = append(out, t.Allowlist[0])
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// checkRepoTiers ties the second App's settings to the tiers that need it: they
+// are required exactly when some tier registers at a repo (a repo tier that could
+// not mint would hold a job forever, and a stray second App is a credential with
+// no purpose), and every such repo belongs to the tenant's owner.
+func checkRepoTiers(cfg Config, tiers map[string]tier) error {
+	repos := repoTierRepos(tiers)
+	for _, r := range repos {
+		if ownerOf(r) != ownerOf(cfg.Target) {
+			return fmt.Errorf("a tier registers at %s, which is not owned by %s", r, cfg.Target)
+		}
+	}
+	switch {
+	case len(repos) > 0 && cfg.RepoInstallationID == 0:
+		return fmt.Errorf("BROKER_REPO_INSTALLATION_ID, BROKER_REPO_APP_ENV and BROKER_REPO_APP_KEY are required: a tier registers at %s", repos[0])
+	case len(repos) == 0 && cfg.RepoInstallationID != 0:
+		return errors.New("BROKER_REPO_INSTALLATION_ID, BROKER_REPO_APP_ENV and BROKER_REPO_APP_KEY must not be set: no tier registers at a repo")
+	}
+	return nil
 }
 
 // Seams over the hcloud client so the token-file and startup-proof tests never
@@ -239,6 +337,7 @@ func (c Config) apply() {
 	tenantOwner = ownerOf(c.Target)
 	installationID = c.InstallationID
 	incusProject = c.IncusProject
+	maxTotalRunners = c.MaxTotal
 	runnerGroupDefault = c.RunnerGroupID
 	memFloorBytes = c.MemFloor
 	diskFloorBytes, diskPool = c.DiskFloor, c.DiskPool

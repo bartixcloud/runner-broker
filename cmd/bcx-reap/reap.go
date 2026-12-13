@@ -17,6 +17,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ import (
 	"time"
 
 	"github.com/bartixcloud/runner-broker/appauth"
+	"github.com/bartixcloud/runner-broker/docker"
 	"github.com/bartixcloud/runner-broker/hcloud"
 )
 
@@ -83,8 +85,10 @@ type instance struct {
 	ID        int64  // hcloud server id; zero for Incus
 	Name      string
 	CreatedAt float64
-	Status    string        // hcloud server status ("off", "running", ...)
-	MaxAge    time.Duration // hcloud tier ceiling; zero applies no ceiling
+	Status    string        // hcloud server status ("off", "running", ...) or docker state ("exited", ...)
+	MaxAge    time.Duration // hcloud and docker tier ceiling; zero applies no ceiling
+	CID       string        // docker container id; empty for the other backends
+	RepoTier  bool          // docker: the tier registers at a repo (second App)
 }
 
 // incusInstance is the raw element of `incus list --format json`.
@@ -137,6 +141,10 @@ type deps struct {
 	loadTiers       func(path string) (map[string]tier, error)
 	readToken       func(path string) (string, error)
 	newHcloudClient func(token string) hcloudOps
+
+	newDockerClient func(socket string) dockerOps
+	mintRepoToken   func(installationID int, appEnvFile, keyPath string) (string, error)
+	secretsDir      string // "" = secretsRoot
 }
 
 func defaultDeps() deps {
@@ -150,6 +158,14 @@ func defaultDeps() deps {
 		loadTiers:       loadTiers,
 		readToken:       readHcloudToken,
 		newHcloudClient: func(token string) hcloudOps { return hcloud.New(token) },
+		newDockerClient: func(socket string) dockerOps { return docker.New(socket) },
+		mintRepoToken: func(installationID int, appEnvFile, keyPath string) (string, error) {
+			appID, err := appauth.AppIDFromFile(appEnvFile)
+			if err != nil {
+				return "", err
+			}
+			return appauth.NewInstallationToken(appID, installationID, keyPath).Get()
+		},
 	}
 }
 
@@ -249,6 +265,7 @@ const (
 	reasonMaxAge
 	reasonCeiling
 	reasonIdle
+	reasonStatusExited
 )
 
 func (r reapReason) String() string {
@@ -263,6 +280,8 @@ func (r reapReason) String() string {
 		return "ceiling"
 	case reasonIdle:
 		return "idle"
+	case reasonStatusExited:
+		return "status-exited"
 	default:
 		panic(fmt.Sprintf("unknown reap reason %d", r))
 	}
@@ -304,6 +323,20 @@ func reapReasonFor(inst instance, busy bool, now float64, trustBusyCheck bool) r
 			return reasonMaxAge
 		}
 		if trustBusyCheck && !busy && age > hcloudIdleSeconds {
+			return reasonIdle
+		}
+	case backendDocker:
+		// A finished or dead container is done and only holds a slot (and its
+		// key directory); the tier ceiling does not depend on GitHub; the idle
+		// rule (no runner entry, or not busy, after the idle time) may be
+		// disabled by the zero-runner guard.
+		if inst.Status == dockerExited || inst.Status == dockerDead {
+			return reasonStatusExited
+		}
+		if inst.MaxAge > 0 && age > inst.MaxAge.Seconds() {
+			return reasonMaxAge
+		}
+		if trustBusyCheck && !busy && age > idleTTLSeconds {
 			return reasonIdle
 		}
 	default:
@@ -564,9 +597,27 @@ func truncate(s string, n int) string {
 // exactly the class that once filled the shared Incus pool. Both failures are
 // reported in the returned error.
 func sweep(env map[string]string, d deps) error {
+	// tiers.yml is read once; a failure only costs the hcloud and docker parts
+	// (each reports it), and it keeps the project mandatory as it always was.
+	var tiers map[string]tier
+	if d.loadTiers != nil {
+		if t, err := d.loadTiers(tiersFile(env)); err == nil {
+			tiers = t
+		}
+	}
 	project := env["BROKER_INCUS_PROJECT"]
 	if project == "" {
-		return errors.New("BROKER_INCUS_PROJECT is required: every incus call is scoped to it")
+		// Only a broker with an incus tier needs the project. Without a readable
+		// tiers.yml we cannot tell, so it stays required.
+		incusTier := ""
+		for name, t := range tiers {
+			if t.Backend == backendIncus && (incusTier == "" || name < incusTier) {
+				incusTier = name
+			}
+		}
+		if tiers == nil || incusTier != "" {
+			return errors.New("BROKER_INCUS_PROJECT is required: every incus call is scoped to it")
+		}
 	}
 	tpaths, err := targetPaths(env)
 	if err != nil {
@@ -581,9 +632,11 @@ func sweep(env map[string]string, d deps) error {
 		return err
 	}
 
-	instances, err := d.listInstances(project)
-	if err != nil {
-		return err
+	var instances []instance
+	if project != "" {
+		if instances, err = d.listInstances(project); err != nil {
+			return err
+		}
 	}
 
 	busy := make(map[string]struct{})
@@ -604,50 +657,86 @@ func sweep(env map[string]string, d deps) error {
 		d.log.Printf("ERROR hcloud sweep failed, skipping every hcloud delete this pass: %v", hcloudErr)
 		hc = hcloudPass{}
 	}
+	dk, dockerErr := d.dockerSweep(env, tiers)
+	if dockerErr != nil {
+		d.log.Printf("ERROR docker sweep failed, skipping every docker delete this pass: %v", dockerErr)
+		dk = dockerPass{}
+	}
 
-	// The zero-runner guard covers both backends: a wrong empty busy set must
+	// Repo-registered tiers keep their runners at a repo, which the org listing
+	// does not show: ask there, with the second App's token. If that fails, the
+	// busy state of those containers is unknown, so none of that tier is deleted
+	// (the other tiers are unaffected).
+	repoTotal := 0
+	var repoErr error
+	if len(dk.repoPaths) > 0 {
+		var repoBusy map[string]struct{}
+		repoBusy, repoTotal, repoErr = d.repoRunners(env, dk.repoPaths)
+		if repoErr != nil {
+			d.log.Printf("ERROR repo App check failed, skipping every docker delete of repo-registered tiers this pass: %v", repoErr)
+			kept := dk.instances[:0:0]
+			for _, inst := range dk.instances {
+				if !inst.RepoTier {
+					kept = append(kept, inst)
+				}
+			}
+			dk.instances = kept
+		} else {
+			for n := range repoBusy {
+				busy[n] = struct{}{}
+			}
+		}
+	}
+
+	// The zero-runner guard covers every backend: a wrong empty busy set must
 	// not let the idle rule kill a live VM. It disables only the idle rule (spec
-	// §6); the Incus hard ceiling, hcloud status==off and hcloud max_age still
-	// apply.
+	// §6); the Incus hard ceiling, hcloud status==off and max_age, docker exited
+	// and max_age still apply.
 	trustBusyCheck := true
-	if len(instances)+len(hc.instances) > 0 {
-		total := 0
+	if len(instances)+len(hc.instances)+len(dk.instances) > 0 {
+		total := repoTotal
 		for _, p := range tpaths {
 			c, err := d.runnerTotal(p, token)
 			if err != nil {
 				// The busy check cannot be trusted either way; report the
 				// hcloud failure captured above with it.
-				return errors.Join(err, hcloudErr)
+				return errors.Join(err, hcloudErr, dockerErr)
 			}
 			total += c
 		}
 		if total == 0 {
-			if len(instances) > 0 {
+			switch {
+			case len(instances) > 0:
 				d.log.Printf("ERROR GitHub reports 0 total runner(s) under %q but %d ci-* instance(s) exist in "+
 					"incus project %s — the installation may lack runner read access, or a transient "+
 					"API issue; skipping idle-TTL reaping this pass (hard ceiling still enforced)",
 					tpaths, len(instances), project)
-			} else {
+			case len(hc.instances) > 0:
 				d.log.Printf("INFO GitHub reports 0 total runner(s) under %q but %d hcloud server(s) exist — "+
 					"an empty runner list is normal after a job; skipping the hcloud idle rule this pass "+
 					"(off and max_age still enforced)", tpaths, len(hc.instances))
+			default:
+				d.log.Printf("INFO GitHub reports 0 total runner(s) under %q but %d docker container(s) exist — "+
+					"an empty runner list is normal after a job; skipping the docker idle rule this pass "+
+					"(exited and max_age still enforced)", tpaths, len(dk.instances))
 			}
 			trustBusyCheck = false
 		}
 	}
 
-	all := make([]instance, 0, len(instances)+len(hc.instances))
+	all := make([]instance, 0, len(instances)+len(hc.instances)+len(dk.instances))
 	all = append(all, instances...)
 	all = append(all, hc.instances...)
+	all = append(all, dk.instances...)
 
 	now := unixSeconds(d.now())
 	doomed := reapCandidates(all, busy, now, trustBusyCheck)
 	failed := 0
 	for _, c := range doomed {
-		// A Hetzner VM is not in an Incus project, and naming one would send
-		// incident triage to the wrong host.
+		// Only Incus lives in an Incus project, and naming it for another host
+		// would send incident triage to the wrong place.
 		projectField := project
-		if c.Backend == backendHcloud {
+		if c.Backend != backendIncus {
 			projectField = "-"
 		}
 		d.log.Printf("WARNING reaping orphaned instance %s (tenant=%s project=%s) backend=%s tier=%s server=%s age=%s status=%s rule=%s",
@@ -667,22 +756,50 @@ func sweep(env map[string]string, d deps) error {
 				failed++
 				d.log.Printf("ERROR failed to delete hcloud server %s (id=%d): %s", logSafe(c.Name), c.ID, truncate(err.Error(), maxLogChars))
 			}
+		case backendDocker:
+			if err := d.removeDocker(dk.api, c); err != nil {
+				failed++
+				d.log.Printf("ERROR failed to delete docker container %s: %s", logSafe(c.Name), truncate(err.Error(), maxLogChars))
+			}
 		default:
 			panic(fmt.Sprintf("unknown instance backend %d", c.Backend))
 		}
 	}
 	if len(doomed) == 0 {
-		d.log.Printf("INFO reap: nothing to do (%d instance(s) checked in project %s)", len(instances), project)
+		d.log.Printf("INFO reap: nothing to do (%d instance(s) checked in project %s)", len(instances), dashIfEmpty(project))
 		if len(hc.tiers) > 0 {
 			d.log.Printf("INFO reap: hcloud: nothing to do (%d server(s) checked in tiers %v)", len(hc.instances), hc.tiers)
+		}
+		if len(dk.tiers) > 0 {
+			d.log.Printf("INFO reap: docker: nothing to do (%d container(s) checked in tiers %v)", len(dk.instances), dk.tiers)
 		}
 	}
 	var errs []error
 	if hcloudErr != nil {
 		errs = append(errs, fmt.Errorf("hcloud sweep: %w", hcloudErr))
 	}
+	if dockerErr != nil {
+		errs = append(errs, fmt.Errorf("docker sweep: %w", dockerErr))
+	}
+	if repoErr != nil {
+		errs = append(errs, fmt.Errorf("repo App check: %w", repoErr))
+	}
 	if failed > 0 {
 		errs = append(errs, fmt.Errorf("%d of %d orphaned instance(s) could not be deleted", failed, len(doomed)))
+	}
+	// Directories whose container AutoRemove already took. Only after a clean
+	// docker listing: a failed list deletes nothing (docker.SweepOrphans).
+	if dockerErr == nil && dk.api != nil {
+		tenant := env["BROKER_TENANT"]
+		removed, err := docker.SweepOrphans(context.Background(), d.secretsRoot(), func(ctx context.Context) ([]docker.Container, error) {
+			return dk.api.List(ctx, dockerSelector(tenant, "")...)
+		}, docker.SecretDirsMinAge, d.now())
+		if err != nil {
+			errs = append(errs, err)
+		}
+		for _, name := range removed {
+			d.log.Printf("WARNING removed orphaned secret dir of %s (its container is gone)", logSafe(name))
+		}
 	}
 	return errors.Join(errs...)
 }

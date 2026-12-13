@@ -208,6 +208,15 @@ type runnersReply struct {
 // each registered repo of a user tenant). A registration whose VM is gone shows
 // up here too, so callers must never count this list as capacity.
 func busyRunners(token string) (map[string]struct{}, error) {
+	bases, err := runnerBases()
+	if err != nil {
+		return nil, err
+	}
+	return busyRunnersAt(token, bases)
+}
+
+// runnerBases are the API prefixes the org App's mint registers runners under.
+func runnerBases() ([]string, error) {
 	var bases []string
 	switch parseTargetKind(targetKind) {
 	case kindOrg:
@@ -219,6 +228,11 @@ func busyRunners(token string) (map[string]struct{}, error) {
 	default:
 		return nil, fmt.Errorf("unknown BROKER_TARGET_KIND %q", targetKind)
 	}
+	return bases, nil
+}
+
+// busyRunnersAt reads the busy runners registered under each base with token.
+func busyRunnersAt(token string, bases []string) (map[string]struct{}, error) {
 	busy := make(map[string]struct{})
 	for _, base := range bases {
 		done := false
@@ -241,6 +255,40 @@ func busyRunners(token string) (map[string]struct{}, error) {
 		if !done {
 			return nil, fmt.Errorf("%s has more than %d runners: refusing a partial list", base, listPage*maxRunnerPages)
 		}
+	}
+	return busy, nil
+}
+
+// busyAll is busyRunners plus the runners that repo-registered tiers keep at
+// their repos, which the org listing does not show; they are read with the repo
+// App's token. An unreadable list is an error: guessing is the bug this count avoids.
+func (s *server) busyAll(orgToken string) (map[string]struct{}, error) {
+	busy, err := busyRunners(orgToken)
+	if err != nil {
+		return nil, err
+	}
+	repos := repoTierRepos(s.tiers)
+	if len(repos) == 0 {
+		return busy, nil
+	}
+	src, err := s.tokenFor(tier{RegisterAt: registerRepo})
+	if err != nil {
+		return nil, err
+	}
+	repoToken, err := src.Get()
+	if err != nil {
+		return nil, err
+	}
+	bases := make([]string, 0, len(repos))
+	for _, r := range repos {
+		bases = append(bases, "/repos/"+r)
+	}
+	more, err := busyRunnersAt(repoToken, bases)
+	if err != nil {
+		return nil, err
+	}
+	for n := range more {
+		busy[n] = struct{}{}
 	}
 	return busy, nil
 }
@@ -306,6 +354,7 @@ func idleRunners(vmNames []string, busy map[string]struct{}) map[string]int {
 // Denied and ignored jobs are left alone: the webhook path already cancelled the
 // denied ones, and cancelling again every pass would only fill the journal.
 func (s *server) reconcileOnce(ctx context.Context, token string) {
+	sweepOrphanedDirs()
 	jobs, err := queuedJobs(token)
 	if err != nil {
 		logf("ERROR", "reconcile: %v", err)
@@ -327,7 +376,7 @@ func (s *server) reconcileOnce(ctx context.Context, token string) {
 	}
 	// Spawning on a guess about which runners are busy is the bug this count
 	// exists to avoid; an unreadable list waits for the next pass.
-	busy, err := busyRunners(token)
+	busy, err := s.busyAll(token)
 	if err != nil {
 		logf("ERROR", "reconcile: %v", err)
 		return
@@ -347,7 +396,7 @@ func (s *server) reconcileOnce(ctx context.Context, token string) {
 			}
 			logf("INFO", "reconcile: tier %s has %d queued job(s) and %d idle runner(s) — spawning for job %d (%s)", t, len(queued), idle[t], j.ID, j.Repo)
 			short--
-			s.track(func() { s.safeSpawn(j.ID, t, j.Repo) })
+			s.track(func() { s.safeSpawnRun(j.ID, j.RunID, t, j.Repo) })
 		}
 	}
 }

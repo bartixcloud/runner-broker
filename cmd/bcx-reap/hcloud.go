@@ -40,6 +40,7 @@ type backendKind int
 const (
 	backendIncus backendKind = iota
 	backendHcloud
+	backendDocker
 )
 
 func (b backendKind) String() string {
@@ -48,6 +49,8 @@ func (b backendKind) String() string {
 		return "incus"
 	case backendHcloud:
 		return "hcloud"
+	case backendDocker:
+		return "docker"
 	default:
 		panic(fmt.Sprintf("unknown tier backend %d", b))
 	}
@@ -60,6 +63,9 @@ type tier struct {
 	Backend   backendKind
 	Allowlist []string
 	MaxAge    time.Duration
+	// RepoRegistered mirrors register_at: repo of a docker tier: its runners are
+	// registered at the one repo of its allowlist, not at the org.
+	RepoRegistered bool
 }
 
 // tiersFile mirrors cmd/bcx-broker/config.go loadConfig: BROKER_TIERS_FILE, with
@@ -130,6 +136,27 @@ func decodeTier(n *yaml.Node) (tier, error) {
 			return tier{}, err
 		}
 		return t, nil
+	case backendDocker:
+		if t.Allowlist, err = decodeAllowlist(fields); err != nil {
+			return tier{}, err
+		}
+		if t.MaxAge, err = decodeMaxAge(fields); err != nil {
+			return tier{}, err
+		}
+		if node, ok := fields["register_at"]; ok && node.ShortTag() != "!!null" {
+			var reg string
+			if err := node.Decode(&reg); err != nil {
+				return tier{}, errors.New("register_at must be org or repo")
+			}
+			switch reg {
+			case "org":
+			case "repo":
+				t.RepoRegistered = true
+			default:
+				return tier{}, fmt.Errorf("register_at must be org or repo, got %q", reg)
+			}
+		}
+		return t, nil
 	default:
 		panic(fmt.Sprintf("unknown tier backend %d", t.Backend))
 	}
@@ -152,8 +179,10 @@ func decodeBackend(fields map[string]yaml.Node) (backendKind, error) {
 		return backendIncus, nil
 	case "hcloud":
 		return backendHcloud, nil
+	case "docker":
+		return backendDocker, nil
 	default:
-		return 0, fmt.Errorf("backend must be %q or %q, got %q", backendIncus.String(), backendHcloud.String(), s)
+		return 0, fmt.Errorf("backend must be %q, %q or %q, got %q", backendIncus.String(), backendHcloud.String(), backendDocker.String(), s)
 	}
 }
 
