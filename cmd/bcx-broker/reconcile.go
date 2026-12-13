@@ -354,6 +354,7 @@ func idleRunners(vmNames []string, busy map[string]struct{}) map[string]int {
 // Denied and ignored jobs are left alone: the webhook path already cancelled the
 // denied ones, and cancelling again every pass would only fill the journal.
 func (s *server) reconcileOnce(ctx context.Context, token string) {
+	sweepOrphanedDirs()
 	jobs, err := queuedJobs(token)
 	if err != nil {
 		logf("ERROR", "reconcile: %v", err)

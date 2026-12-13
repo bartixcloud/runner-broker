@@ -350,3 +350,24 @@ func (b dockerBackend) Delete(name string) error {
 	}
 	return nil
 }
+
+// sweepOrphanedDirs removes the per-container directories whose container is gone
+// (docker.SweepOrphans). It runs at start and in every reconcile tick, so a
+// decoded key does not outlive its job by more than one interval. Without a docker
+// client there is nothing to sweep; a failed list deletes nothing.
+func sweepOrphanedDirs() {
+	if dockerAPI == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), docker.CallTimeout)
+	defer cancel()
+	removed, err := docker.SweepOrphans(ctx, secretsBase, func(ctx context.Context) ([]docker.Container, error) {
+		return dockerAPI.List(ctx, dockerSelector("")...)
+	}, docker.SecretDirsMinAge, time.Now())
+	if err != nil {
+		logf("ERROR", "%v", err)
+	}
+	for _, name := range removed {
+		logf("WARNING", "removed orphaned secret dir of %s (its container is gone)", name)
+	}
+}

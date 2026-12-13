@@ -525,6 +525,7 @@ func run(ctx context.Context, lookup func(string) (string, bool)) error {
 	}
 	logf("INFO", "reconcile-on-start: %d existing ci-* instance(s): %s", len(orphans), existing)
 
+	sweepOrphanedDirs()
 	srv := &server{tokens: tokens, repoTokens: repoTokens, tiers: tiers, secrets: secrets}
 	httpd, listener, err := bindSocket(socketPath, &handler{srv: srv})
 	if err != nil {
