@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -39,6 +40,12 @@ type Config struct {
 	MaxTotal        int    // hard ceiling over every tier's running runners; 0 = no ceiling
 	DockerSocket    string // the daemon socket of the docker backend
 	SecretsFromEnv  bool   // tier secrets come from the environment, not the age file
+
+	// The second GitHub App, which registers repo-level runners (free plan: no
+	// runner groups). All three are set together or not at all.
+	RepoInstallationID int
+	RepoAppEnv         string
+	RepoAppKey         string
 }
 
 // projectRe keeps BROKER_INCUS_PROJECT a plain name: a leading dash would be
@@ -120,6 +127,21 @@ func loadConfig(lookup func(string) (string, bool)) (Config, error) {
 			cfg.MaxTotal = n
 		}
 	}
+	repoID, hasRepoID := lookup("BROKER_REPO_INSTALLATION_ID")
+	cfg.RepoAppEnv = get("BROKER_REPO_APP_ENV", "")
+	cfg.RepoAppKey = get("BROKER_REPO_APP_KEY", "")
+	if hasRepoID || cfg.RepoAppEnv != "" || cfg.RepoAppKey != "" {
+		if n, err := parsePositiveInt(repoID); err != nil {
+			fail("BROKER_REPO_INSTALLATION_ID must be a positive integer, got %q", repoID)
+		} else {
+			cfg.RepoInstallationID = n
+		}
+		for name, v := range map[string]string{"BROKER_REPO_APP_ENV": cfg.RepoAppEnv, "BROKER_REPO_APP_KEY": cfg.RepoAppKey} {
+			if !filepath.IsAbs(v) {
+				fail("%s must be an absolute path, got %q", name, v)
+			}
+		}
+	}
 	cfg.DockerSocket = get("BROKER_DOCKER_SOCKET", "/var/run/docker.sock")
 	if !filepath.IsAbs(cfg.DockerSocket) {
 		fail("BROKER_DOCKER_SOCKET=%q must be an absolute path", cfg.DockerSocket)
@@ -184,6 +206,39 @@ func checkIncusProject(cfg Config, tiers map[string]tier) error {
 		if t.Backend == backendIncus && tierIsUsable(name, tiers, ownerOf(cfg.Target)) {
 			return fmt.Errorf("BROKER_INCUS_PROJECT is required: tier %q runs on incus", name)
 		}
+	}
+	return nil
+}
+
+// repoTierRepos lists, sorted and without duplicates, the repos that
+// repo-registered tiers register at.
+func repoTierRepos(tiers map[string]tier) []string {
+	var out []string
+	for _, t := range tiers {
+		if t.RegisterAt == registerRepo && len(t.Allowlist) == 1 && !slices.Contains(out, t.Allowlist[0]) {
+			out = append(out, t.Allowlist[0])
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// checkRepoTiers ties the second App's settings to the tiers that need it: they
+// are required exactly when some tier registers at a repo (a repo tier that could
+// not mint would hold a job forever, and a stray second App is a credential with
+// no purpose), and every such repo belongs to the tenant's owner.
+func checkRepoTiers(cfg Config, tiers map[string]tier) error {
+	repos := repoTierRepos(tiers)
+	for _, r := range repos {
+		if ownerOf(r) != ownerOf(cfg.Target) {
+			return fmt.Errorf("a tier registers at %s, which is not owned by %s", r, cfg.Target)
+		}
+	}
+	switch {
+	case len(repos) > 0 && cfg.RepoInstallationID == 0:
+		return fmt.Errorf("BROKER_REPO_INSTALLATION_ID, BROKER_REPO_APP_ENV and BROKER_REPO_APP_KEY are required: a tier registers at %s", repos[0])
+	case len(repos) == 0 && cfg.RepoInstallationID != 0:
+		return errors.New("BROKER_REPO_INSTALLATION_ID, BROKER_REPO_APP_ENV and BROKER_REPO_APP_KEY must not be set: no tier registers at a repo")
 	}
 	return nil
 }

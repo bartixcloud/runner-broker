@@ -136,6 +136,27 @@ func targetPath(repoFullName string) (string, error) {
 	}
 }
 
+// targetPathFor is targetPath per tier: an org-registered tier registers where
+// the broker always did, a repo-registered tier at exactly the one repo its
+// allowlist names. A repo outside that allowlist, or one of another owner, is an
+// error: the second App's token must not be usable anywhere else.
+func targetPathFor(t tier, repoFullName string) (string, error) {
+	switch t.RegisterAt {
+	case registerOrg:
+		return targetPath(repoFullName)
+	case registerRepo:
+		if len(t.Allowlist) != 1 || t.Allowlist[0] != repoFullName || !repoNameRe.MatchString(repoFullName) {
+			return "", fmt.Errorf("%q is not the repo this tier registers at", repoFullName)
+		}
+		if ownerOf(repoFullName) != tenantOwner {
+			return "", fmt.Errorf("%q is not owned by %s", repoFullName, target)
+		}
+		return "/repos/" + repoFullName, nil
+	default:
+		panic(fmt.Sprintf("unknown register kind %d", t.RegisterAt))
+	}
+}
+
 // ---------------------------------------------------------------------------
 // decision core
 // ---------------------------------------------------------------------------
@@ -418,6 +439,19 @@ func runnerGroupID(token, groupName string) (int, error) {
 	return 0, fmt.Errorf("runner group %q not found in org %s", groupName, target)
 }
 
+// runnerGroupIDFor is the group a tier's runners join. A repo runner has no
+// group (the free plan has only Default), so no API call is made for it.
+func runnerGroupIDFor(token string, t tier) (int, error) {
+	switch t.RegisterAt {
+	case registerOrg:
+		return runnerGroupID(token, t.RunnerGroup)
+	case registerRepo:
+		return runnerGroupDefault, nil
+	default:
+		panic(fmt.Sprintf("unknown register kind %d", t.RegisterAt))
+	}
+}
+
 // runnerGroupsReply is the part of GET /orgs/{org}/actions/runner-groups the
 // broker reads. A missing field decodes to its zero value, so callers validate.
 type runnerGroupsReply struct {
@@ -454,11 +488,11 @@ func mintJitconfig(token, name, t string, tiers map[string]tier, repoFullName st
 // mintRunner is mintJitconfig plus GitHub's runner id, which spawn needs to
 // delete the registration when the VM never comes up.
 func mintRunner(token, name, t string, tiers map[string]tier, repoFullName string) (string, int, error) {
-	groupID, err := runnerGroupID(token, tiers[t].RunnerGroup)
+	groupID, err := runnerGroupIDFor(token, tiers[t])
 	if err != nil {
 		return "", 0, err
 	}
-	path, err := targetPath(repoFullName)
+	path, err := targetPathFor(tiers[t], repoFullName)
 	if err != nil {
 		return "", 0, err
 	}
@@ -495,10 +529,16 @@ func mintRunner(token, name, t string, tiers map[string]tier, repoFullName strin
 // leaked registration is reaped by GitHub's offline-runner cleanup, not allowed
 // to fail the job twice.
 func deleteRunner(token, repoFullName string, id int) {
+	deleteRunnerFor(token, tier{}, repoFullName, id)
+}
+
+// deleteRunnerFor is deleteRunner at the path and with the token of t's
+// registration kind: a repo runner is deleted at its repo, with the repo token.
+func deleteRunnerFor(token string, t tier, repoFullName string, id int) {
 	if id < 1 {
 		return
 	}
-	path, err := targetPath(repoFullName)
+	path, err := targetPathFor(t, repoFullName)
 	if err != nil {
 		logf("ERROR", "runner cleanup skipped for id %d: %v", id, err)
 		return
@@ -914,7 +954,7 @@ func spawn(token string, jobID int, t string, tiers map[string]tier, secrets map
 	if cfg.Backend == backendHcloud || cfg.Backend == backendDocker {
 		defer func() {
 			if !launched {
-				deleteRunner(token, repoFullName, runnerID)
+				deleteRunnerFor(token, cfg, repoFullName, runnerID)
 			}
 		}()
 	}
@@ -923,7 +963,7 @@ func spawn(token string, jobID int, t string, tiers map[string]tier, secrets map
 	}
 	if cfg.Backend == backendHcloud {
 		spec.Remint = func(newName string) (string, error) {
-			deleteRunner(token, repoFullName, runnerID)
+			deleteRunnerFor(token, cfg, repoFullName, runnerID)
 			newJIT, newID, err := mintRunner(token, newName, t, tiers, repoFullName)
 			if err != nil {
 				return "", err
