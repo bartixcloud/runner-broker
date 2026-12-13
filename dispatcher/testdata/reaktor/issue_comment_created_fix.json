@@ -1,0 +1,8 @@
+{
+  "action": "created",
+  "issue": {"number": 7, "labels": [{"name": "reaktor"}]},
+  "comment": {"body": "/fix try the lockfile"},
+  "repository": {"name": "demo", "full_name": "ekd-akd/demo", "default_branch": "main", "archived": false},
+  "sender": {"login": "jona"},
+  "installation": {"id": 5}
+}

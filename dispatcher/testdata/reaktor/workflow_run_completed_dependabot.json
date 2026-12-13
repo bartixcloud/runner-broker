@@ -1,0 +1,12 @@
+{
+  "action": "completed",
+  "workflow_run": {
+    "id": 5000000001,
+    "head_branch": "dependabot/pip/ruff-0.8.0",
+    "conclusion": "success",
+    "pull_requests": []
+  },
+  "repository": {"name": "demo", "full_name": "ekd-akd/demo", "default_branch": "main", "archived": false},
+  "sender": {"login": "dependabot[bot]"},
+  "installation": {"id": 5}
+}

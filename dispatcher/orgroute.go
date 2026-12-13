@@ -66,6 +66,7 @@ type orgFields struct {
 	repoName      string
 	repoNameSet   bool // repository.name present as a string
 	defaultBranch string
+	archived      bool // repository.archived is true
 }
 
 func readOrgFields(body []byte) orgFields {
@@ -78,6 +79,7 @@ func readOrgFields(body []byte) orgFields {
 	if repo, ok := decodeObject(root["repository"]); ok {
 		f.repoName, f.repoNameSet = asString(repo["name"])
 		f.defaultBranch, _ = asString(repo["default_branch"])
+		f.archived, _ = asBool(repo["archived"])
 	}
 	return f
 }
