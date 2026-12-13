@@ -47,6 +47,7 @@ var (
 	incusProject               string
 	runnerGroupDefault         int // kind=user only: repo runners join the default group
 	memFloorBytes              uint64
+	maxTotalRunners            int // hard ceiling over all tiers; 0 = off
 	diskFloorBytes             uint64
 	diskPool                   string
 	tiersFile                  string
@@ -822,11 +823,40 @@ func tryReserve(t string, tiers map[string]tier) bool {
 	launchLock.Lock()
 	defer launchLock.Unlock()
 
+	// The ceiling comes first and is checked under the same lock as the tier's
+	// own admission, so two jobs of the same moment cannot both take the last slot.
+	all := 0
+	for _, n := range reserved {
+		all += n
+	}
+	if capped, err := totalCapReached(tiers, all); err != nil {
+		logf("ERROR", "try_reserve(%s): cannot count runners for the total ceiling, refusing reservation: %s", t, err)
+		return false
+	} else if capped {
+		logf("WARNING", "ADMISSION REFUSED total tier=%s tenant=%s: the ceiling of %d runners over all tiers is reached — "+
+			"the job waits for a free slot; the reconciler retries every %s", t, tenant, maxTotalRunners, reconcileInterval)
+		return false
+	}
+
 	if !backendOf(cfg.Backend).Admit(t, cfg, reserved[t]) {
 		return false
 	}
 	reserved[t]++
 	return true
+}
+
+// totalCapReached reports whether every slot under BROKER_MAX_TOTAL is taken by
+// a running runner of any tier or a reservation in flight (reservedAll). The
+// caller holds launchLock. Not being able to list is an error, never "none".
+func totalCapReached(tiers map[string]tier, reservedAll int) (bool, error) {
+	if maxTotalRunners == 0 {
+		return false, nil
+	}
+	names, err := runningRunnersAll(tiers)
+	if err != nil {
+		return false, err
+	}
+	return len(names)+reservedAll >= maxTotalRunners, nil
 }
 
 func releaseReservation(t string) {

@@ -337,6 +337,7 @@ func (c Config) apply() {
 	tenantOwner = ownerOf(c.Target)
 	installationID = c.InstallationID
 	incusProject = c.IncusProject
+	maxTotalRunners = c.MaxTotal
 	runnerGroupDefault = c.RunnerGroupID
 	memFloorBytes = c.MemFloor
 	diskFloorBytes, diskPool = c.DiskFloor, c.DiskPool
