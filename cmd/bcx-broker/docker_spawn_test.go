@@ -61,7 +61,7 @@ func TestSpawnDockerWithdrawsTheJitRegistrationOnAHardError(t *testing.T) {
 	useDocker(t, f)
 	swap(t, &availableBytes, func() (uint64, error) { return 64 << 30, nil })
 	tiers, err := loadTierYAML(t, dockerTierYAML("akd-x", map[string]string{
-		"run_gate": "default-branch-manual", "allowlist": `["ekd-akd/infra"]`, "secrets": "[SOME_SECRET]",
+		"register_at": "repo", "runner_group": "-", "run_gate": "default-branch-manual", "allowlist": `["ekd-akd/infra"]`, "secrets": "[SOME_SECRET]",
 		"secret_files": `[{secret: SOME_SECRET, path: /run/secrets/x.pem, decode: base64}]`,
 	}))
 	if err != nil {
@@ -72,7 +72,7 @@ func TestSpawnDockerWithdrawsTheJitRegistrationOnAHardError(t *testing.T) {
 		t.Fatal("want the decode error")
 	}
 	paths := ghPaths(*calls)
-	if len(paths) == 0 || paths[len(paths)-1] != "DELETE /orgs/ekd-akd/actions/runners/321" {
+	if len(paths) == 0 || paths[len(paths)-1] != "DELETE /repos/ekd-akd/infra/actions/runners/321" {
 		t.Errorf("gh calls = %v", paths)
 	}
 	if f.createCount() != 0 {

@@ -142,9 +142,9 @@ func TestDockerTierRejectsWritableMountWithoutTrusted(t *testing.T) {
 	}
 }
 
-func TestMountAllowedAllowsSecretsBelowRootOnly(t *testing.T) {
-	if err := mountAllowed("/run/bcx-broker/secrets/ci-x-1-abcdef", false); err != nil {
-		t.Errorf("per-container secrets dir must be allowed: %v", err)
+func TestMountAllowedNeverAllowsKeyRootBelowRoot(t *testing.T) {
+	if err := mountAllowed(secretsRoot+"/ci-x-1-abcdef", false); err == nil {
+		t.Error("a configured mount must not reach a per-container key directory")
 	}
 	if err := mountAllowed("/run/bcx-broker/secrets", false); err == nil {
 		t.Error("the secrets root itself exposes every container's secrets")
@@ -229,7 +229,7 @@ func TestAgentTierNeedsExactlyOneRepo(t *testing.T) {
 }
 
 func TestSecretFilePathMustBeUnderRunSecrets(t *testing.T) {
-	base := map[string]string{"secrets": "[SOME_SECRET]", "run_gate": "default-branch-manual"}
+	base := map[string]string{"register_at": "repo", "runner_group": "-", "secrets": "[SOME_SECRET]", "run_gate": "default-branch-manual"}
 	for _, p := range []string{"/etc/passwd", "/run/secrets/../../etc/passwd", "/run/secrets", "/run/secrets/", "relative", "/run/secretsx/a"} {
 		f := map[string]string{"secret_files": `[{secret: SOME_SECRET, path: "` + p + `"}]`}
 		for k, v := range base {
@@ -241,7 +241,7 @@ func TestSecretFilePathMustBeUnderRunSecrets(t *testing.T) {
 
 func TestSecretFileNeedsDeclaredSecret(t *testing.T) {
 	f := map[string]string{
-		"secrets": "[SOME_SECRET]", "run_gate": "default-branch-manual",
+		"register_at": "repo", "runner_group": "-", "secrets": "[SOME_SECRET]", "run_gate": "default-branch-manual",
 		"secret_files": `[{secret: OTHER_SECRET, path: /run/secrets/o}]`,
 	}
 	wantTierError(t, dockerTierYAML("x", f), "OTHER_SECRET")
@@ -255,7 +255,7 @@ func TestSecretFileNeedsDeclaredSecret(t *testing.T) {
 
 func TestSecretFileParsesDecodeAndPath(t *testing.T) {
 	f := map[string]string{
-		"secrets": "[SOME_SECRET]", "run_gate": "default-branch-manual",
+		"register_at": "repo", "runner_group": "-", "secrets": "[SOME_SECRET]", "run_gate": "default-branch-manual",
 		"secret_files": `[{secret: SOME_SECRET, path: /run/secrets/akd-reaktor.pem, decode: base64}]`,
 	}
 	tiers, err := loadTierYAML(t, dockerTierYAML("x", f))
@@ -308,7 +308,7 @@ func TestIncusTierRejectsDockerKeys(t *testing.T) {
 func TestDockerTierEnvIsValidatedAndNeverNamesJIT(t *testing.T) {
 	wantTierError(t, dockerTierYAML("x", map[string]string{"env": `["no equals sign"]`}), "env")
 	wantTierError(t, dockerTierYAML("x", map[string]string{"env": `["ACTIONS_RUNNER_INPUT_JITCONFIG=x"]`}), "ACTIONS_RUNNER_INPUT_JITCONFIG")
-	f := map[string]string{"secrets": "[SOME_SECRET]", "run_gate": "default-branch-manual", "env": `["SOME_SECRET=leak"]`}
+	f := map[string]string{"register_at": "repo", "runner_group": "-", "secrets": "[SOME_SECRET]", "run_gate": "default-branch-manual", "env": `["SOME_SECRET=leak"]`}
 	wantTierError(t, dockerTierYAML("x", f), "SOME_SECRET")
 	if _, err := loadTierYAML(t, dockerTierYAML("x", map[string]string{"env": `["HTTPS_PROXY=http://p:3128"]`})); err != nil {
 		t.Errorf("plain env must pass: %v", err)

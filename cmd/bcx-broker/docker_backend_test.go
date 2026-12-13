@@ -131,7 +131,7 @@ func TestRawSecretWithoutSecretFilesGoesToRunSecretsName(t *testing.T) {
 	f := &fakeDockerAPI{}
 	root := useDocker(t, f)
 	tr, err := loadTierYAML(t, dockerTierYAML("akd-agent", map[string]string{
-		"run_gate": "default-branch-manual", "secrets": "[OLLAMA_API_KEY]"}))
+		"register_at": "repo", "runner_group": "-", "run_gate": "default-branch-manual", "secrets": "[OLLAMA_API_KEY]"}))
 	if err != nil {
 		t.Fatal(err)
 	}

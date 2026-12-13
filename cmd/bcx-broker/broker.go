@@ -797,9 +797,10 @@ func runningRunnersAll(tiers map[string]tier) ([]string, error) {
 	var names []string
 	seen := make(map[backendKind]struct{}, len(tiers))
 	for name, cfg := range tiers {
-		// An hcloud tier this tenant cannot use has no token (config.go), so it
+		// An hcloud tier this tenant cannot use has no token (config.go), and a docker tier of
+		// another owner has no client, so such a tier
 		// must not force a list the tenant is not allowed to make.
-		if cfg.Backend == backendHcloud && !tierIsUsable(name, tiers, "") {
+		if (cfg.Backend == backendHcloud || cfg.Backend == backendDocker) && !tierIsUsable(name, tiers, "") {
 			continue
 		}
 		if _, ok := seen[cfg.Backend]; ok {

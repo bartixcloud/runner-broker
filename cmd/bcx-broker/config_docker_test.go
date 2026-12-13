@@ -105,7 +105,7 @@ func secretTiers(t *testing.T) map[string]tier {
 	t.Helper()
 	swap(t, &tenantOwner, "alpha-org")
 	f := map[string]string{
-		"secrets": "[REAKTOR_APP_KEY_B64]", "run_gate": "default-branch-manual", "allowlist": `["alpha-org/reaktor"]`,
+		"register_at": "repo", "runner_group": "-", "secrets": "[REAKTOR_APP_KEY_B64]", "run_gate": "default-branch-manual", "allowlist": `["alpha-org/reaktor"]`,
 	}
 	tiers, err := loadTierYAML(t, dockerTierYAML("akd-reaktor", f))
 	if err != nil {

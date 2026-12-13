@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"path"
 	"path/filepath"
@@ -37,11 +38,13 @@ var (
 // protectedMountRoots are the places an untrusted profile must never see, nor
 // any directory that contains them. A var so the symlink test can add a root it
 // controls.
-var protectedMountRoots = []string{"/proc", "/sys", "/dev", "/var/run", "/run", "/opt/nuklaut", "/etc/nuklaut"}
+var protectedMountRoots = []string{
+	"/proc", "/sys", "/dev", "/var/run", "/run", "/opt/nuklaut", "/etc", "/var/lib", "/root", "/home", "/boot",
+}
 
 // forbiddenNetworks are the networks an untrusted profile may not join:
 // the host's, the default bridge, and the edge network the platform's services share.
-var forbiddenNetworks = []string{"host", "bridge", "edge"}
+var forbiddenNetworks = []string{"host", "bridge", "default", "edge"}
 
 // mountAllowed decides whether src may be the source of a bind mount. A trusted
 // tier may mount anything absolute (it is the profile that holds the socket); an
@@ -59,9 +62,9 @@ func mountAllowed(src string, trusted bool) error {
 	if path.Base(clean) == "docker.sock" {
 		return fmt.Errorf("mount source %q is a docker socket", src)
 	}
-	if strings.HasPrefix(clean, secretsRoot+"/") {
-		return nil
-	}
+	// No exception for the key root: the broker adds each container's own key
+	// directory itself, outside this check, so a configured mount can never reach
+	// another job's directory.
 	if clean == "/" {
 		return fmt.Errorf("mount source %q is the host root", src)
 	}
@@ -326,10 +329,14 @@ func validateDockerTier(t tier) error {
 		}
 		// A symlink in the path would carry the mount somewhere the name does not
 		// say. A source that does not exist yet is judged by its name alone.
-		if resolved, err := filepath.EvalSymlinks(src); err == nil && resolved != path.Clean(src) {
+		resolved, err := filepath.EvalSymlinks(src)
+		switch {
+		case err == nil && resolved != path.Clean(src):
 			if err := mountAllowed(resolved, false); err != nil {
 				return fmt.Errorf("mount %q resolves through a symlink: %w", m, err)
 			}
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
+			return fmt.Errorf("mount %q: cannot resolve the source path: %w", m, err)
 		}
 	}
 	if err := validateSecrets(t); err != nil {
@@ -337,6 +344,12 @@ func validateDockerTier(t tier) error {
 	}
 	if (len(t.Secrets) > 0 || t.RegisterAt == registerRepo) && t.RunGate == gateNone {
 		return errors.New("a tier with secrets or register_at: repo needs a run_gate (it must not run arbitrary workflows)")
+	}
+	// An idle JIT runner takes any queued job that carries its labels, so a runner
+	// registered for the whole org could be handed another repo's job together
+	// with its key. A tier with keys is bound to one repo at registration.
+	if !t.Trusted && len(t.Secrets) > 0 && t.RegisterAt != registerRepo {
+		return errors.New("a tier with secrets that is not trusted must have register_at: repo")
 	}
 	return validateEnv(t)
 }
