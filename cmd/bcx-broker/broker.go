@@ -577,15 +577,7 @@ var errLaunchAbandoned = errors.New("launch abandoned")
 
 // backends is the one implementation per kind. A var so tests can swap a fake
 // host and prove the broker calls the seam rather than Incus.
-var backends = map[backendKind]backend{backendIncus: incusBackend{}, backendHcloud: hcloudBackend{}, backendDocker: dockerBackendUnwired{}}
-
-// dockerBackendUnwired stands in for the docker backend until Task 3 wires it.
-type dockerBackendUnwired struct{}
-
-func (dockerBackendUnwired) Running(string) ([]string, error) { panic("docker backend not wired") }
-func (dockerBackendUnwired) Admit(string, tier, int) bool     { panic("docker backend not wired") }
-func (dockerBackendUnwired) Launch(launchSpec) error          { panic("docker backend not wired") }
-func (dockerBackendUnwired) Delete(string) error              { panic("docker backend not wired") }
+var backends = map[backendKind]backend{backendIncus: incusBackend{}, backendHcloud: hcloudBackend{}, backendDocker: dockerBackend{}}
 
 // backendOf resolves a tier's backend. The switch is exhaustive: a kind added
 // without an implementation must fail loudly, not fall back to Incus.
@@ -915,10 +907,11 @@ func spawn(token string, jobID int, t string, tiers map[string]tier, secrets map
 		return "", err
 	}
 	// hcloud has no ephemeral flag: an explicit delete is the lifecycle. If the
-	// VM is never created after the mint, remove its registration too. Incus
-	// keeps its old behaviour.
+	// VM is never created after the mint, remove its registration too; a docker
+	// container that never starts leaves the same unused registration behind.
+	// Incus keeps its old behaviour.
 	launched := false
-	if cfg.Backend == backendHcloud {
+	if cfg.Backend == backendHcloud || cfg.Backend == backendDocker {
 		defer func() {
 			if !launched {
 				deleteRunner(token, repoFullName, runnerID)

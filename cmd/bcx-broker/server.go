@@ -378,12 +378,29 @@ func run(ctx context.Context, lookup func(string) (string, bool)) error {
 	if err != nil {
 		return err
 	}
-	secrets, err := loadSecrets()
+	if err := checkIncusProject(cfg, tiers); err != nil {
+		return err
+	}
+	var secrets map[string]string
+	if cfg.SecretsFromEnv {
+		secrets, err = loadSecretsFromEnv(tiers, lookup)
+	} else {
+		secrets, err = loadSecrets()
+	}
 	if err != nil {
 		return err
 	}
 	if err := checkTierSecrets(tiers, secrets); err != nil {
 		return err
+	}
+	dockerClient, err := loadDockerClient(cfg, tiers)
+	if err != nil {
+		return err
+	}
+	if dockerClient != nil {
+		dockerAPI = dockerClient
+	} else {
+		dockerAPI = nil
 	}
 	hcloudClient, err := loadHcloudClient(cfg, tiers)
 	if err != nil {
