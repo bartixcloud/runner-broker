@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/bartixcloud/runner-broker/appauth"
@@ -123,11 +124,13 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 
 // ------------------------------------------------------ workflow dispatch ----
 
-// WorkflowRequest is one workflow_dispatch of the mirror repo. Repo, when set, is
-// the workflow's single input repo=<name>; org.yml takes none.
+// WorkflowRequest is one workflow_dispatch. For the mirror, Repo (when set) is the
+// workflow's single input repo=<name> and org.yml takes none. For the reaktor, Reaktor
+// carries its five inputs. The two exclude each other.
 type WorkflowRequest struct {
 	Workflow string
 	Repo     string
+	Reaktor  *ReaktorInputs
 }
 
 // WorkflowDispatcher is the seam for the GitHub call that starts a mirror workflow.
@@ -146,21 +149,28 @@ type dispatchInputs struct {
 	Repo string `json:"repo"`
 }
 
+// workflowInputs is the closed set of input shapes a dispatch body can carry.
+type workflowInputs interface{ isWorkflowInputs() }
+
+func (dispatchInputs) isWorkflowInputs() {}
+func (ReaktorInputs) isWorkflowInputs()  {}
+
 type dispatchBody struct {
-	Ref    string          `json:"ref"`
-	Inputs *dispatchInputs `json:"inputs,omitempty"`
+	Ref    string         `json:"ref"`
+	Inputs workflowInputs `json:"inputs,omitempty"`
 }
 
 // GitHubWorkflowDispatcher POSTs
-// <APIBase>/repos/<SpiegelRepo>/actions/workflows/<workflow>/dispatches with an
-// installation token of the akd-spiegel App. Neither the token nor the response
+// <APIBase>/repos/<Repo>/actions/workflows/<workflow>/dispatches with an installation
+// token of the App that owns Repo (akd-spiegel for the mirror, the dispatch App for the
+// reaktor; one dispatcher value per target). Neither the token nor the response
 // body beyond a clipped excerpt ever reaches an error.
 type GitHubWorkflowDispatcher struct {
-	APIBase     string // https://api.github.com in production
-	SpiegelRepo string // "<owner>/<name>"
-	Ref         string
-	Tokens      TokenSource
-	Client      *http.Client
+	APIBase string // https://api.github.com in production
+	Repo    string // "<owner>/<name>" of the target repo
+	Ref     string
+	Tokens  TokenSource
+	Client  *http.Client
 }
 
 // Dispatch validates req (it reaches a URL path and a workflow input), then calls
@@ -170,7 +180,16 @@ func (d *GitHubWorkflowDispatcher) Dispatch(ctx context.Context, req WorkflowReq
 		return fmt.Errorf("refusing to dispatch workflow %q", clip(req.Workflow, logFieldLimit))
 	}
 	body := dispatchBody{Ref: d.Ref}
-	if req.Repo != "" {
+	switch {
+	case req.Reaktor != nil && req.Repo != "":
+		return errors.New("refusing to dispatch with both a repo and reaktor inputs")
+	case req.Reaktor != nil:
+		clean, err := req.Reaktor.sanitized()
+		if err != nil {
+			return fmt.Errorf("refusing to dispatch: %w", err)
+		}
+		body.Inputs = clean
+	case req.Repo != "":
 		if !validRepoName(req.Repo) {
 			return errors.New("refusing to dispatch with an invalid repo input")
 		}
@@ -182,12 +201,12 @@ func (d *GitHubWorkflowDispatcher) Dispatch(ctx context.Context, req WorkflowReq
 	}
 	token, err := d.Tokens.Get()
 	if err != nil {
-		return fmt.Errorf("installation token for %s: %w", d.SpiegelRepo, err)
+		return fmt.Errorf("installation token for %s: %w", d.Repo, err)
 	}
 	if token == "" {
 		return errors.New("installation token is empty")
 	}
-	endpoint := d.APIBase + "/repos/" + d.SpiegelRepo + "/actions/workflows/" + url.PathEscape(req.Workflow) + "/dispatches"
+	endpoint := d.APIBase + "/repos/" + d.Repo + "/actions/workflows/" + url.PathEscape(req.Workflow) + "/dispatches"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("build dispatch request: %w", err)
@@ -212,5 +231,7 @@ func (d *GitHubWorkflowDispatcher) Dispatch(ctx context.Context, req WorkflowReq
 		return nil
 	}
 	excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, dispatchErrBodyLimit))
-	return fmt.Errorf("dispatch %s: status %d: %s", req.Workflow, resp.StatusCode, clip(string(bytes.TrimSpace(excerpt)), dispatchErrBodyLimit))
+	// GitHub never echoes the token; a proxy or a broken reply might, and it must not reach the log.
+	text := strings.ReplaceAll(string(bytes.TrimSpace(excerpt)), token, "[redacted]")
+	return fmt.Errorf("dispatch %s: status %d: %s", req.Workflow, resp.StatusCode, clip(text, dispatchErrBodyLimit))
 }

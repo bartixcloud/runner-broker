@@ -29,7 +29,8 @@ const (
 	usage = "usage: bcx-dispatcher (no arguments; configured by BCX_WEBHOOK_SECRET and the optional\n" +
 		"BCX_DISPATCHER_HOST, BCX_DISPATCHER_PORT, BCX_DISPATCHER_MAP, BCX_BROKER_SOCKET_DIR,\n" +
 		"BCX_DISPATCHER_POKE_TIMEOUT; org mode, switched on by an \"org\" section in the map, also reads\n" +
-		"AKD_SPIEGEL_APP_ENV, AKD_SPIEGEL_APP_KEY and, to message findings, BCX_TELEGRAM_TOKEN_FILE with\n" +
+		"AKD_SPIEGEL_APP_ENV, AKD_SPIEGEL_APP_KEY, with a reaktor_repo in the section also\n" +
+		"AKD_REAKTOR_DISPATCH_APP_ENV and AKD_REAKTOR_DISPATCH_APP_KEY, and, to message findings, BCX_TELEGRAM_TOKEN_FILE with\n" +
 		"BCX_TELEGRAM_CHAT_ID)"
 )
 
@@ -96,6 +97,11 @@ func newServer(cfg dispatcher.Config, table dispatcher.Table, getenv func(string
 	if err != nil {
 		return nil, err
 	}
+	if table.Org.Reaktor != nil {
+		if auth, err = auth.WithReaktor(getenv); err != nil {
+			return nil, err
+		}
+	}
 	srv, err := dispatcher.NewOrgServer(cfg, table, auth, log)
 	if err != nil {
 		return nil, err
@@ -108,7 +114,7 @@ func newServer(cfg dispatcher.Config, table dispatcher.Table, getenv func(string
 		srv.Org.Notify = notifier
 	}
 	log.Info("org mode", "owner", table.Org.Owner, "spiegel", table.Org.SpiegelRepo,
-		"telegram", notifier != nil)
+		"reaktor", table.Org.Reaktor != nil, "telegram", notifier != nil)
 	return srv, nil
 }
 

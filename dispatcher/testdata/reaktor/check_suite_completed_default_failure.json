@@ -1,0 +1,12 @@
+{
+  "action": "completed",
+  "check_suite": {
+    "id": 7000000002,
+    "head_branch": "main",
+    "conclusion": "failure",
+    "app": {"slug": "circleci-checks"}
+  },
+  "repository": {"name": "demo", "full_name": "ekd-akd/demo", "default_branch": "main", "archived": false},
+  "sender": {"login": "jona"},
+  "installation": {"id": 5}
+}

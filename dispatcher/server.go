@@ -297,6 +297,15 @@ func (s *Server) org(w http.ResponseWriter, d delivery, plan OrgPlan) {
 		s.reply(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	if plan.Reaktor != nil {
+		// A copy: the decision's pointer stays untouched. Only a UUID becomes an input
+		// (the dispatch sanitizes again).
+		in := *plan.Reaktor
+		if deliveryPattern.MatchString(d.id) {
+			in.Delivery = d.id
+		}
+		plan.Reaktor = &in
+	}
 	if !s.startOrg(plan) {
 		s.Log.Warn("org plan refused: dispatcher is shutting down", "delivery", d.id)
 		s.reply(w, http.StatusServiceUnavailable, "shutting down")

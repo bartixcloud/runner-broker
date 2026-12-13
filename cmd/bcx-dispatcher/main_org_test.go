@@ -231,3 +231,99 @@ func TestRunWithoutOrgSectionIgnoresTheSpiegelVariables(t *testing.T) {
 		t.Errorf("exit = %d, want 0", code)
 	}
 }
+
+// reaktorRig is newOrgRig with a reaktor section and its dispatch App credentials.
+func reaktorRig(t *testing.T) *orgRig {
+	t.Helper()
+	r := newOrgRig(t)
+	dir := t.TempDir()
+	keyFile, appEnv := filepath.Join(dir, "rk.pem"), filepath.Join(dir, "rk.env")
+	if err := os.WriteFile(keyFile, []byte(r.keyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(appEnv, []byte("BCX_APP_ID=5252\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	table, err := os.ReadFile(r.env["BCX_DISPATCHER_MAP"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	withReaktor := strings.Replace(string(table), `"spiegel_installation":77`,
+		`"spiegel_installation":77,"reaktor_repo":"ekd-akd/reaktor","reaktor_installation":88,"reaktor_bot_login":"akd-reaktor[bot]"`, 1)
+	if withReaktor == string(table) {
+		t.Fatal("the table has no spiegel_installation to extend")
+	}
+	r.env["BCX_DISPATCHER_MAP"] = writeTable(t, withReaktor)
+	r.env["AKD_REAKTOR_DISPATCH_APP_ENV"] = appEnv
+	r.env["AKD_REAKTOR_DISPATCH_APP_KEY"] = keyFile
+	return r
+}
+
+func TestRunOrgModeWithReaktorSectionStartsAndLogsIt(t *testing.T) {
+	r := reaktorRig(t)
+	addr, stderr, done := startRun(t, r.env)
+	if code := oneShot(t, http.MethodGet, addr, "/healthz", "", ""); code != 200 {
+		t.Errorf("healthz = %d", code)
+	}
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("kill: %v", err)
+	}
+	if code := awaitExit(t, done); code != 0 {
+		t.Fatalf("exit = %d\n%s", code, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, "reaktor=true") {
+		t.Errorf("the reaktor must be logged as on:\n%s", out)
+	}
+	for _, secret := range []string{strings.TrimSpace(r.keyPEM), "5252"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("a secret leaked into the log:\n%s", out)
+		}
+	}
+}
+
+func TestRunOrgModeWithReaktorSectionFailsTheStartOnBadCredentials(t *testing.T) {
+	cases := map[string]struct {
+		tweak   func(e map[string]string)
+		wantErr string
+	}{
+		"missing app env": {func(e map[string]string) { e["AKD_REAKTOR_DISPATCH_APP_ENV"] = "/nonexistent/rk.env" }, "/nonexistent/rk.env"},
+		"missing key":     {func(e map[string]string) { e["AKD_REAKTOR_DISPATCH_APP_KEY"] = "/nonexistent/rk.pem" }, "/nonexistent/rk.pem"},
+		"relative path":   {func(e map[string]string) { e["AKD_REAKTOR_DISPATCH_APP_KEY"] = "rk.pem" }, "AKD_REAKTOR_DISPATCH_APP_KEY"},
+		"default paths absent": {func(e map[string]string) {
+			delete(e, "AKD_REAKTOR_DISPATCH_APP_ENV")
+			delete(e, "AKD_REAKTOR_DISPATCH_APP_KEY")
+		}, "/etc/akd-reaktor-dispatch/app.env"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := reaktorRig(t)
+			tc.tweak(r.env)
+			var stderr lockedBuffer
+			if code := run(nil, envOf(r.env), &stderr); code != 1 {
+				t.Fatalf("exit = %d, want 1\n%s", code, stderr.String())
+			}
+			out := stderr.String()
+			if !strings.Contains(out, tc.wantErr) || strings.Contains(out, "listening") {
+				t.Errorf("stderr must name %q and the server must not start:\n%s", tc.wantErr, out)
+			}
+			if strings.Contains(out, strings.TrimSpace(r.keyPEM)) {
+				t.Errorf("a secret leaked:\n%s", out)
+			}
+		})
+	}
+}
+
+// Without a reaktor section its variables are never read.
+func TestRunOrgModeWithoutReaktorIgnoresItsVariables(t *testing.T) {
+	r := newOrgRig(t)
+	r.env["AKD_REAKTOR_DISPATCH_APP_ENV"] = "relative-and-wrong"
+	r.env["AKD_REAKTOR_DISPATCH_APP_KEY"] = "relative-and-wrong"
+	_, _, done := startRun(t, r.env)
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("kill: %v", err)
+	}
+	if code := awaitExit(t, done); code != 0 {
+		t.Errorf("exit = %d, want 0", code)
+	}
+}

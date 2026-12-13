@@ -31,7 +31,15 @@ up the repo (`sichern.sh`), rates destructive events (a Go port of `erkennung.py
 checked against shared golden vectors in `dispatcher/testdata/sicherung/`), snapshots
 with `restic-sichern.sh` on a critical finding, appends the findings as JSON lines, and
 dispatches the mirror repo's `fakten.yml` / `org.yml`. Events of the mirror repo itself
-never start a mirror job (loop protection). Setup: [`DEPLOY.md`](DEPLOY.md#org-instance).
+never start a mirror job (loop protection).
+
+An optional `reaktor_*` block in the org section adds a second dispatch target: after a
+pre-filter, `workflow_run`, `check_suite`, `pull_request`, `issue_comment` and `issues`
+start the reaktor workflow (`reaktor.yml` in the reaktor repo) with five flat string
+inputs (`art`, `repo`, `bezug`, `branch`, `delivery`) through a second GitHub App that
+can only dispatch there. Without `reaktor_repo` nothing changes, byte for byte. Rules and
+loop protection: [`DEPLOY.md`](DEPLOY.md#reaktor-dispatch-org-instance). Setup:
+[`DEPLOY.md`](DEPLOY.md#org-instance).
 
 ## Invariants
 

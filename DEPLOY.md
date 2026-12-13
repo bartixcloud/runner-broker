@@ -258,7 +258,7 @@ One message per event, sent right after the findings are appended to the befund 
 before restic starts, so a slow snapshot never delays the alert. A failed message is
 logged and does not stop the plan; the token never appears in a log line.
 
-All of these are read only in org mode. The scripts `sichern.sh` and `restic-sichern.sh` run
+All of these are read only in org mode (the reaktor pair only when `reaktor_repo` is set). The scripts `sichern.sh` and `restic-sichern.sh` run
 with `SICHERUNG_WURZEL` set from the config; their own environment (`RESTIC_*`,
 `SICHERUNG_MOUNT`, `SICHERUNG_TOKEN_DATEI`, ...) is inherited from the unit's
 `EnvironmentFile=`. The unit's user needs write access to `befund_datei`'s directory and
@@ -277,6 +277,73 @@ each in `befund_datei`.
 A second token for the clone fetch (the `akd-leitstand` App) is minted with
 `bcx-appauth token --installation-id <int> --key <pem> --app-env <env file>`; with
 `--app-env` the id comes from that file only.
+
+### Reaktor dispatch (org instance)
+
+An optional second dispatch target in the `org` section. It is off unless `reaktor_repo`
+is set; without it the instance behaves as before (the existing decision
+table is pinned by a test). Add the keys next to the `spiegel_*` ones:
+
+```json
+"reaktor_repo": "ekd-akd/reaktor",
+"reaktor_installation": 0,
+"reaktor_bot_login": "akd-reaktor[bot]"
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `reaktor_repo` | off | `<owner>/<name>` whose workflow is dispatched; owner must be the org's, must differ from `spiegel_repo` |
+| `reaktor_installation` | required | installation id of the dispatch App on that repo (`0` fails the start) |
+| `reaktor_bot_login` | required | login the reaktor's own App acts as, exactly `<slug>[bot]` as GitHub sends it in `sender.login` |
+| `reaktor_workflow` / `reaktor_ref` | `reaktor.yml` / `main` | workflow file and branch it runs on |
+| `reaktor_issue_label` | `reaktor` | label that marks the reaktor's human channel |
+| `reaktor_autoren` | `["dependabot[bot]"]` | PR authors (bot logins) that may wake the reaktor, case-insensitive |
+| `reaktor_branch_praefixe` | `["dependabot/"]` | head-branch prefixes of those bots' PRs, case-sensitive |
+
+Any `reaktor_*` key without `reaktor_repo`, an empty list, a list over 20 entries or an
+invalid value stops the start (an empty allowlist would silence the reaktor without
+saying so). The dispatch App (`actions: write` on the reaktor repo only, no webhook) is
+configured by two paths, read only when the section is present:
+
+| Variable | Default | Content |
+|---|---|---|
+| `AKD_REAKTOR_DISPATCH_APP_ENV` | `/etc/akd-reaktor-dispatch/app.env` | file with `BCX_APP_ID=<numeric app id>` |
+| `AKD_REAKTOR_DISPATCH_APP_KEY` | `/etc/akd-reaktor-dispatch/app.pem` | the App's RSA private key, 0600 |
+
+The dispatched workflow takes exactly five string inputs (GitHub allows 10): `art` (the
+event name), `repo` (name without owner), `bezug` (PR or issue number; run id for
+`workflow_run`, suite id for `check_suite`), `branch` (PR head branch or `head_branch`; a
+reading aid only, empty when over 255 bytes or holding a control character) and
+`delivery` (`X-GitHub-Delivery`, only if it is a UUID). Empty `branch`/`delivery` are left
+out. There is no `sender` input. The event only wakes the reaktor; it reads the state
+itself. The pre-filter, so that the single reaktor slot is not clogged:
+
+- `pull_request` (`opened`, `closed`, `reopened`, `synchronize`, `ready_for_review`,
+  `converted_to_draft`) only from an author in `reaktor_autoren`.
+- `workflow_run` / `check_suite` (`completed`) only on a branch with a prefix from
+  `reaktor_branch_praefixe` (any conclusion: green means merge), or when the branch is the
+  repo's default branch and the conclusion is `failure` or `timed_out`. A `check_suite` only
+  from a non-`github-actions` app (Actions runs arrive as `workflow_run`).
+- `issues` (`opened`, `reopened`, `closed`) and `issue_comment` (`created`) only if the
+  issue carries `reaktor_issue_label`.
+- Archived repositories never start it; the mirror jobs of the same event stay as before.
+
+Loop protection (reaktor spec 5.9):
+
+1. In the reaktor repo, `workflow_run`, `check_suite` and `pull_request` start nothing:
+   every run of `reaktor.yml` / `agent.yml` there produces them, so each dispatch would
+   start the next.
+2. `issues` and `issue_comment` in the reaktor repo still count: cases about that repo get
+   their issue there and `/fix`, `/ignorieren`, `/retry` must work.
+3. `pull_request`, `issues` and `issue_comment` caused by `reaktor_bot_login` start nothing,
+   in every repo; an unreadable or missing `sender` fails closed. Check results of its own
+   pushes (`workflow_run`, `check_suite`) still count: they close the case.
+
+Also, `workflow_run` and `check_suite` of the mirror repo never start the reaktor (the
+mirror runs per push and hourly per repo: a flood). A failed reaktor dispatch (404 when
+`reaktor.yml` is missing, 422 on wrong inputs, a token error) is logged with the clipped
+response and no token, the mirror dispatch of the same event is unaffected, and nothing is
+retried: GitHub does not redeliver, the reaktor's hourly pass picks the case up.
 
 ## Converge on a push to `main` (`branch_pokes`)
 

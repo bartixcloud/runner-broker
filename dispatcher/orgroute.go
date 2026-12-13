@@ -22,6 +22,9 @@ const (
 	OrgJobSpiegelFakten
 	// OrgJobSpiegelOrg dispatches the mirror's org-wide workflow.
 	OrgJobSpiegelOrg
+	// OrgJobReaktor dispatches the reaktor workflow with the plan's ReaktorInputs. It
+	// always runs behind the other jobs of a plan.
+	OrgJobReaktor
 	// orgJobCount is the number of defined values; tests loop up to it.
 	orgJobCount
 )
@@ -37,6 +40,8 @@ func (j OrgJob) String() string {
 		return "spiegel-fakten"
 	case OrgJobSpiegelOrg:
 		return "spiegel-org"
+	case OrgJobReaktor:
+		return "reaktor"
 	default: // orgJobUnset, orgJobCount and anything out of range
 		return fmt.Sprintf("invalid org job %d", int(j))
 	}
@@ -56,6 +61,8 @@ type OrgPlan struct {
 	BadName bool
 	// Jobs run in this order, one repo at a time.
 	Jobs []OrgJob
+	// Reaktor holds the inputs of OrgJobReaktor; non-nil exactly when that job is in Jobs.
+	Reaktor *ReaktorInputs
 }
 
 // orgFields are the payload fields RouteOrg reads beyond Payload. Each is decoded on
@@ -66,6 +73,7 @@ type orgFields struct {
 	repoName      string
 	repoNameSet   bool // repository.name present as a string
 	defaultBranch string
+	archived      bool // repository.archived is true
 }
 
 func readOrgFields(body []byte) orgFields {
@@ -78,6 +86,7 @@ func readOrgFields(body []byte) orgFields {
 	if repo, ok := decodeObject(root["repository"]); ok {
 		f.repoName, f.repoNameSet = asString(repo["name"])
 		f.defaultBranch, _ = asString(repo["default_branch"])
+		f.archived, _ = asBool(repo["archived"])
 	}
 	return f
 }
@@ -138,6 +147,20 @@ func RouteOrg(event string, body []byte, p Payload, t Table) Decision {
 
 	f := readOrgFields(body)
 	jobs, reason := orgJobsFor(event, p, f, repo == t.Org.spiegelFullName())
+	// The reaktor job goes behind the existing ones and is decided on its own: it never
+	// changes which of the other jobs run.
+	var reaktor *ReaktorInputs
+	if t.Org.Reaktor != nil && validRepoName(f.repoName) {
+		in, why := reaktorAnlass(event, body, f, repo, *t.Org)
+		switch {
+		case why == "":
+			jobs = append(jobs, OrgJobReaktor)
+			reaktor = &in
+		case len(jobs) == 0 && (event == string(ReaktorIssues) || event == string(ReaktorIssueComment)):
+			// The mirror does not know these two events; the reaktor's reason is the useful one.
+			reason = why
+		}
+	}
 	if len(jobs) == 0 {
 		return Decision{Action: ActionIgnore, Reason: reason}
 	}
@@ -145,6 +168,7 @@ func RouteOrg(event string, body []byte, p Payload, t Table) Decision {
 	switch {
 	case validRepoName(f.repoName):
 		plan.Repo = f.repoName
+		plan.Reaktor = reaktor
 	case !f.repoNameSet && repoOptional(event):
 		// The detection reports a payload without a repository by itself.
 		plan.Jobs = []OrgJob{OrgJobErkennung}

@@ -1,0 +1,7 @@
+{
+  "action": "opened",
+  "issue": {"number": 7, "labels": [{"name": "bug"}, {"name": "reaktor"}]},
+  "repository": {"name": "demo", "full_name": "ekd-akd/demo", "default_branch": "main", "archived": false},
+  "sender": {"login": "jona"},
+  "installation": {"id": 5}
+}
