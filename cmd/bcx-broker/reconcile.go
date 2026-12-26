@@ -360,11 +360,18 @@ func (s *server) reconcileOnce(ctx context.Context, token string) {
 		logf("ERROR", "reconcile: %v", err)
 		return
 	}
+	// A job the broker will not launch for (its runner group never assigns it, or
+	// it already cost its share of runners) is not demand. Left in, it would stay
+	// in `queued` below and hide one idle runner of its tier from the jobs that
+	// do need it, or tempt a spawn for them beyond the shortfall.
+	gate := newGroupGate()
 	wanted := make(map[string][]queuedJob)
 	for _, j := range jobs {
-		if dec := decideJobAction(j.Labels, j.Repo, s.tiers, ""); dec.action == actionSpawn {
-			wanted[dec.tier] = append(wanted[dec.tier], j)
+		dec := decideJobAction(j.Labels, j.Repo, s.tiers, "")
+		if dec.action != actionSpawn || !s.mayLaunch(token, gate, j.ID, j.RunID, dec.tier, j.Repo) {
+			continue
 		}
+		wanted[dec.tier] = append(wanted[dec.tier], j)
 	}
 	if len(wanted) == 0 {
 		return

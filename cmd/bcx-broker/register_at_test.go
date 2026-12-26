@@ -65,7 +65,9 @@ func TestOrgTierStillUsesOrgTokenAndGroupLookup(t *testing.T) {
 	srv := &server{tokens: fakeTokens{token: "org-tok"}, repoTokens: fakeTokens{token: "repo-tok"}, tiers: tiers, secrets: map[string]string{}}
 	srv.safeSpawn(8, "akd", "ekd-akd/infra")
 	paths := ghPaths(*calls)
-	if len(paths) != 2 || paths[0] != "GET /orgs/ekd-akd/actions/runner-groups" || paths[1] != "POST /orgs/ekd-akd/actions/runners/generate-jitconfig" {
+	// The first list is the group's workflow restriction (preflight), the second
+	// the group id for the mint.
+	if len(paths) != 3 || paths[0] != "GET /orgs/ekd-akd/actions/runner-groups" || paths[1] != "GET /orgs/ekd-akd/actions/runner-groups" || paths[2] != "POST /orgs/ekd-akd/actions/runners/generate-jitconfig" {
 		t.Errorf("gh calls = %v", paths)
 	}
 	for _, c := range *calls {

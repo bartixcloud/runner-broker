@@ -503,6 +503,8 @@ func TestReconcileSpawnsNothingWhenTheRunnerListIsUnreadable(t *testing.T) {
 	logs := captureLog(t)
 	ghStub(t, func(c ghCall) ([]byte, error) {
 		switch {
+		case strings.HasSuffix(c.path, "/runner-groups"):
+			return groupsReply(t, "build-ephemeral", 42), nil
 		case runnersRe.MatchString(c.path):
 			return nil, errors.New("403 resource not accessible")
 		case strings.HasPrefix(c.path, "/orgs/alpha-org/repos"):

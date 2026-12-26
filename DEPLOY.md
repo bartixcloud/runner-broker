@@ -63,6 +63,37 @@ measured (`incus query /1.0/storage-pools/<pool>/resources`) refuses too. `BROKE
 pool (default `default`). Both are broker environment variables; a value that does not parse stops
 the unit, like `BROKER_MEM_FLOOR`.
 
+## Jobs no runner will take (spawn bounds)
+
+A queued job that GitHub never assigns to the runners the broker mints used to start a new
+runner whenever the reaper had deleted the last idle one (2026-12-25/26: `e2e` on a feature
+branch, group `e2e-ephemeral` restricted to `e2e.yml@refs/heads/main`, about 65 servers in 12 h).
+Two bounds stop that. Both refuse with one `WARNING REFUSE job <id> ...` line per job and reason
+(repeated at most every 15 min) and never cancel the run; the job stays queued until GitHub ends
+it after 24 h or someone cancels it.
+
+- **Runner-group restriction.** For an org tier whose group has `restricted_to_workflows`, the
+  broker reads `selected_workflows` and the run (`event`, `head_branch`, `path`,
+  `referenced_workflows`) and starts a runner only if the run's workflow at its ref is listed.
+  Refs by event: `workflow_dispatch` the branch, `push` the branch or tag, `schedule` /
+  `workflow_run` / `repository_dispatch` the repo's default branch, `pull_request`
+  `refs/pull/<n>/merge`. Any other event, an unreadable group or run, a reply without
+  `restricted_to_workflows`, or an unparseable entry with no match means "cannot tell" and also
+  refuses. Repo-registered tiers and user tenants have no group and skip it. It needs no new App
+  permission (the broker already lists the org's runner groups and reads runs).
+- **Spawn ledger.** Any other cause is bounded by counting launches per job: at most 3 runners per
+  job, the second no sooner than 2 min and the third 4 min after the previous one. Only a runner
+  that was actually launched counts (a refused reservation, mint or launch error does not). The
+  count lives in `/var/lib/bcx-broker/<tenant>.spawns.json` (mode 0600, written atomically before
+  each launch, records dropped after 48 h) so a restart does not reset it. An unreadable,
+  corrupt or unwritable ledger stops the unit; a launch whose record cannot be written is
+  refused. `BROKER_STATE_DIR` overrides the directory (absolute path); the unit's
+  `StateDirectory=bcx-broker` creates the default, so a rollout needs the new unit file and a
+  `systemctl daemon-reload`, not only the binary.
+
+Both bounds also keep a refused job out of the reconciler's demand count, so it cannot make an
+unrelated job spawn an extra runner.
+
 ## Hetzner Cloud (`backend: hcloud`)
 
 An hcloud tier runs one-shottable Hetzner Cloud servers instead of Incus containers. It is

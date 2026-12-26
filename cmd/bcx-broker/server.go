@@ -58,6 +58,9 @@ type server struct {
 	tiers      map[string]tier
 	secrets    map[string]string
 	wg         sync.WaitGroup // spawn and cancel goroutines in flight
+	// spawns bounds how many runners one job may cause (spawnledger.go). The zero
+	// value is a working in-memory ledger; run() opens it on the state file.
+	spawns spawnLedger
 }
 
 // tokenFor is the token that registers runners for t. A repo tier without the
@@ -295,12 +298,12 @@ func (s *server) safeSpawnRun(jobID, runID int, t, repoFullName string) {
 		logf("ERROR", "spawn for job %d: %v", jobID, err)
 		return
 	}
+	orgToken, err := s.tokens.Get()
+	if err != nil {
+		logf("ERROR", "preflight for job %d: %v", jobID, err)
+		return
+	}
 	if cfg.RunGate != gateNone {
-		orgToken, err := s.tokens.Get()
-		if err != nil {
-			logf("ERROR", "run gate for job %d: %v", jobID, err)
-			return
-		}
 		verdict, why := runGate(orgToken, cfg, repoFullName, runID)
 		switch verdict {
 		case gateAdmit:
@@ -316,18 +319,78 @@ func (s *server) safeSpawnRun(jobID, runID int, t, repoFullName string) {
 			panic(fmt.Sprintf("unknown gate verdict %d", verdict))
 		}
 	}
+	if !s.mayLaunch(orgToken, newGroupGate(), jobID, runID, t, repoFullName) {
+		return
+	}
 	token, err := src.Get()
 	if err != nil {
 		logf("ERROR", "github api error spawning for job %d: %v", jobID, err)
 		return
 	}
-	if _, err := spawn(token, jobID, t, s.tiers, s.secrets, repoFullName); err != nil {
+	// Recorded before the launch, taken back if no runner came of it: see begin.
+	undo, err := s.spawns.begin(jobID, t)
+	if err != nil {
+		logf("WARNING", "REFUSE job %d repo=%q tier=%s: %v", jobID, repoFullName, t, err)
+		return
+	}
+	name, err := spawn(token, jobID, t, s.tiers, s.secrets, repoFullName)
+	if name == "" {
+		undo() // refused reservation, abandoned or failed launch: no runner exists
+	}
+	if err != nil {
 		var he *httpError
 		if errors.As(err, &he) {
 			logf("ERROR", "github api error spawning for job %d: %v", jobID, err)
 			return
 		}
 		logf("ERROR", "spawn failed for job %d: %v", jobID, err)
+	}
+}
+
+// mayLaunch is the broker's answer to "is another runner for this job worth
+// starting", for both the webhook path and the reconciler. It refuses, with one
+// WARNING per job and reason (repeated at most every warnEvery), when
+//
+//   - the runner group GitHub assigns from would never hand this run's job to the
+//     runner (rungroup.go), or the broker cannot tell (fail closed), or
+//   - the job already caused maxSpawnsPerJob runners that nobody used, or the
+//     last one is too recent (spawnledger.go).
+//
+// A refused job is not cancelled: it is not malicious, and cancelling takes the
+// whole run, jobs on other runners included. It stays queued and GitHub ends it
+// after 24 h, or a person cancels it.
+func (s *server) mayLaunch(orgToken string, gate *groupGate, jobID, runID int, t, repoFullName string) bool {
+	switch st, spawns, retryAt := s.spawns.check(jobID); st {
+	case spawnAllowed:
+	case spawnBackoff:
+		s.refuse(jobID, "backoff", "REFUSE job %d repo=%q tier=%s: %d runner(s) launched for it so far, none took it; next launch not before %s",
+			jobID, repoFullName, t, spawns, retryAt.UTC().Format("15:04:05Z"))
+		return false
+	case spawnExhausted:
+		s.refuse(jobID, "exhausted", "REFUSE job %d repo=%q tier=%s: %d runner(s) launched for it, none took it (limit %d); not launching another — "+
+			"fix the cause or cancel the run", jobID, repoFullName, t, spawns, maxSpawnsPerJob)
+		return false
+	default:
+		panic(fmt.Sprintf("unknown spawn state %d", st))
+	}
+	switch verdict, why := gate.check(orgToken, s.tiers[t], repoFullName, runID); verdict {
+	case gateAdmit:
+	case gateReject:
+		s.refuse(jobID, "group", "REFUSE job %d repo=%q tier=%s: no runner of this tier will be assigned it: %s", jobID, repoFullName, t, gateReason(why))
+		return false
+	case gateUnknown:
+		s.refuse(jobID, "group-unknown", "REFUSE job %d repo=%q tier=%s: cannot tell whether the runner group would assign it (%s) — not launching", jobID, repoFullName, t, gateReason(why))
+		return false
+	default:
+		panic(fmt.Sprintf("unknown gate verdict %d", verdict))
+	}
+	return true
+}
+
+// refuse logs a refusal as a WARNING, once per job and reason for warnEvery.
+func (s *server) refuse(jobID int, reason, format string, args ...any) {
+	if s.spawns.shouldWarn(fmt.Sprintf("%d/%s", jobID, reason)) {
+		logf("WARNING", format, args...)
 	}
 }
 
@@ -527,6 +590,11 @@ func run(ctx context.Context, lookup func(string) (string, bool)) error {
 
 	sweepOrphanedDirs()
 	srv := &server{tokens: tokens, repoTokens: repoTokens, tiers: tiers, secrets: secrets}
+	// Before the socket and the first reconcile pass: a broker that cannot keep
+	// its spawn ledger must not start spawning.
+	if err := srv.spawns.open(filepath.Join(cfg.StateDir, cfg.Tenant+".spawns.json")); err != nil {
+		return err
+	}
 	httpd, listener, err := bindSocket(socketPath, &handler{srv: srv})
 	if err != nil {
 		return err

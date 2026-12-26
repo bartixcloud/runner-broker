@@ -27,8 +27,8 @@ func spawnEnv(t *testing.T, reply func(c incusCall) (string, string, int)) *incu
 	ghStub(t, func(c ghCall) ([]byte, error) {
 		if strings.HasSuffix(c.path, "/runner-groups") {
 			return mustJSON(t, map[string]any{"runner_groups": []any{
-				map[string]any{"name": "build-ephemeral", "id": 42},
-				map[string]any{"name": "infra-ephemeral", "id": 99},
+				map[string]any{"name": "build-ephemeral", "id": 42, "restricted_to_workflows": false},
+				map[string]any{"name": "infra-ephemeral", "id": 99, "restricted_to_workflows": false},
 			}}), nil
 		}
 		return []byte(`{"encoded_jit_config":"JIT-PAYLOAD"}`), nil

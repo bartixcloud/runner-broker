@@ -51,7 +51,7 @@ func mustJSON(t *testing.T, v any) []byte {
 // groupsReply is a runner-groups reply holding one group.
 func groupsReply(t *testing.T, name string, id int) []byte {
 	t.Helper()
-	return mustJSON(t, map[string]any{"runner_groups": []any{map[string]any{"name": name, "id": id}}})
+	return mustJSON(t, map[string]any{"runner_groups": []any{map[string]any{"name": name, "id": id, "restricted_to_workflows": false}}})
 }
 
 // lines splits log or script output into its non-empty lines.
