@@ -46,7 +46,7 @@ func TestRepoRegisteredTierPostsToRepoPathWithRepoToken(t *testing.T) {
 		t.Errorf("body = %+v", body)
 	}
 	for _, c := range *calls {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			t.Error("a repo tier must not look up a runner group")
 		}
 		// The org token may read the run for the gate; it must never register or delete.
@@ -67,7 +67,7 @@ func TestOrgTierStillUsesOrgTokenAndGroupLookup(t *testing.T) {
 	paths := ghPaths(*calls)
 	// The first list is the group's workflow restriction (preflight), the second
 	// the group id for the mint.
-	if len(paths) != 3 || paths[0] != "GET /orgs/ekd-akd/actions/runner-groups" || paths[1] != "GET /orgs/ekd-akd/actions/runner-groups" || paths[2] != "POST /orgs/ekd-akd/actions/runners/generate-jitconfig" {
+	if len(paths) != 3 || paths[0] != "GET /orgs/ekd-akd/actions/runner-groups?per_page=100&page=1" || paths[1] != "GET /orgs/ekd-akd/actions/runner-groups?per_page=100&page=1" || paths[2] != "POST /orgs/ekd-akd/actions/runners/generate-jitconfig" {
 		t.Errorf("gh calls = %v", paths)
 	}
 	for _, c := range *calls {

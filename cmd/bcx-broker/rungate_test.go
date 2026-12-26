@@ -22,7 +22,7 @@ func gateStub(t *testing.T, run []byte, runErr error) *[]ghCall {
 			return run, runErr
 		case c.method == "GET" && c.path == "/repos/ekd-akd/reaktor":
 			return []byte(`{"default_branch":"main"}`), nil
-		case strings.HasSuffix(c.path, "/runner-groups"):
+		case isGroupList(c.path):
 			return groupsReply(t, "Default", 1), nil
 		case c.method == "POST" && strings.HasSuffix(c.path, "/cancel"):
 			return []byte(`{}`), nil

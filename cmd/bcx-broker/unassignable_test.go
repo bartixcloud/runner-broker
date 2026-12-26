@@ -148,7 +148,7 @@ func TestSpawnLedgerDoesNotCountARefusedReservation(t *testing.T) {
 func TestSpawnLedgerDoesNotCountAFailedMint(t *testing.T) {
 	spawnEnv(t, nil)
 	ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "build-ephemeral", 42), nil
 		}
 		return nil, errors.New("jitconfig failed")
@@ -463,7 +463,7 @@ func groupCase(t *testing.T, group []byte, run runDoc) (launches, mints int, log
 	buf := captureLog(t)
 	rec := countEnv(t, fixed(7), fixed[string](), func() []ghRunner { return nil })
 	calls := wrapGH(t, func(c ghCall) ([]byte, bool) {
-		switch c.path {
+		switch groupListPath(c.path) {
 		case "/orgs/alpha-org/actions/runner-groups":
 			return group, true
 		case "/repos/alpha-org/app/actions/runs/100":
@@ -552,7 +552,7 @@ func TestGroupGateFailsClosedWhenGitHubCannotBeRead(t *testing.T) {
 			rec := countEnv(t, fixed(7), fixed[string](), func() []ghRunner { return nil })
 			healthy := gh
 			ghStub(t, func(c ghCall) ([]byte, error) {
-				switch c.path {
+				switch groupListPath(c.path) {
 				case fail:
 					return nil, errors.New("502 bad gateway")
 				case "/orgs/alpha-org/actions/runner-groups":
@@ -575,7 +575,7 @@ func TestGroupGateFailsClosedWhenGitHubCannotBeRead(t *testing.T) {
 func TestAdmittedJobsOfARestrictedGroupAreStillServed(t *testing.T) {
 	rec := countEnv(t, fixed(7, 8), fixed[string](), func() []ghRunner { return nil })
 	wrapGH(t, func(c ghCall) ([]byte, bool) {
-		switch c.path {
+		switch groupListPath(c.path) {
 		case "/orgs/alpha-org/actions/runner-groups":
 			return restrictedGroup(t, mainBuild), true
 		case "/repos/alpha-org/app/actions/runs/100":
@@ -592,7 +592,7 @@ func TestAdmittedJobsOfARestrictedGroupAreStillServed(t *testing.T) {
 func TestUnrestrictedGroupNeedsNoRunLookup(t *testing.T) {
 	spawnEnv(t, nil)
 	calls := ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "build-ephemeral", 42), nil
 		}
 		return []byte(`{"encoded_jit_config":"JIT"}`), nil
@@ -613,7 +613,7 @@ func TestUnrestrictedGroupNeedsNoRunLookup(t *testing.T) {
 func TestGroupRefusalIsNotACancel(t *testing.T) {
 	spawnEnv(t, nil)
 	calls := wrapGH(t, func(c ghCall) ([]byte, bool) {
-		switch c.path {
+		switch groupListPath(c.path) {
 		case "/orgs/alpha-org/actions/runner-groups":
 			return restrictedGroup(t, mainBuild), true
 		case "/repos/alpha-org/app/actions/runs/100":
@@ -726,5 +726,96 @@ func TestAHealthyBootingJobProducesNoWarningAcrossPasses(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "WARNING") {
 		t.Errorf("unexpected warning: %q", logs.String())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// paging of the runner-group list
+// ---------------------------------------------------------------------------
+
+// pagedGroups serves the runner-group list in pages of 100, the group of tier
+// "build" on the page given. A request without page parameters gets page 1, as
+// GitHub would answer it.
+func pagedGroups(t *testing.T, onPage int, workflows ...string) func(c ghCall) ([]byte, bool) {
+	t.Helper()
+	return func(c ghCall) ([]byte, bool) {
+		if groupListPath(c.path) != "/orgs/alpha-org/actions/runner-groups" {
+			return nil, false
+		}
+		page := 1
+		if _, q, ok := strings.Cut(c.path, "?"); ok {
+			if _, err := fmt.Sscanf(q, "per_page=100&page=%d", &page); err != nil {
+				t.Errorf("runner-group list asked with an unexpected query %q", q)
+			}
+		}
+		groups := []any{}
+		if page == onPage {
+			groups = append(groups, map[string]any{"id": 42, "name": "build-ephemeral", "restricted_to_workflows": true, "selected_workflows": workflows})
+		}
+		for len(groups) < 100 && page < onPage {
+			groups = append(groups, map[string]any{"id": 1000 + len(groups), "name": fmt.Sprintf("filler-%d-%d", page, len(groups)), "restricted_to_workflows": false})
+		}
+		return mustJSON(t, map[string]any{"runner_groups": groups}), true
+	}
+}
+
+// More than 30 groups, and ours is not on the first page: the gate must read on,
+// not conclude "not found" and shut the tier down for every job.
+func TestGroupGateFindsAGroupOnALaterPage(t *testing.T) {
+	logs := captureLog(t)
+	rec := countEnv(t, fixed(7), fixed[string](), func() []ghRunner { return nil })
+	wrapGH(t, func(c ghCall) ([]byte, bool) {
+		if b, ok := pagedGroups(t, 2, mainBuild)(c); ok {
+			return b, true
+		}
+		if c.path == "/repos/alpha-org/app/actions/runs/100" {
+			return runDoc{event: "workflow_dispatch", branch: "main", path: ".github/workflows/build.yml"}.json(t), true
+		}
+		return nil, false
+	})
+	reconcilePass(t, newServer(fakeTokens{token: "tok"}))
+	if n := len(rec.withVerb("launch")); n != 1 {
+		t.Fatalf("launches = %d, want 1; log %q", n, logs.String())
+	}
+}
+
+// A listing that never ends is not read forever: the gate gives up, loudly.
+func TestGroupGateGivesUpOnAnEndlessGroupList(t *testing.T) {
+	logs := captureLog(t)
+	rec := countEnv(t, fixed(7), fixed[string](), func() []ghRunner { return nil })
+	wrapGH(t, pagedGroups(t, maxGroupPages+5, mainBuild))
+	reconcilePass(t, newServer(fakeTokens{token: "tok"}))
+	if n := len(rec.withVerb("launch")); n != 0 {
+		t.Fatalf("launches = %d, want 0", n)
+	}
+	if !strings.Contains(logs.String(), "more than") {
+		t.Errorf("want a WARNING that says the list was too long, got %q", logs.String())
+	}
+}
+
+// A transient GitHub error blocks this pass and nothing else: the ledger holds
+// no record of it, and the next healthy pass launches.
+func TestATransientGitHubErrorOnlyBlocksThatPass(t *testing.T) {
+	rec := countEnv(t, fixed(7), fixed[string](), func() []ghRunner { return nil })
+	srv := newServer(fakeTokens{token: "tok"})
+	failing := true
+	healthy := gh
+	ghStub(t, func(c ghCall) ([]byte, error) {
+		if failing && isGroupList(c.path) {
+			return nil, errors.New("502 bad gateway")
+		}
+		return healthy(c.method, c.path, c.token, c.body)
+	})
+	reconcilePass(t, srv)
+	if n := len(rec.withVerb("launch")); n != 0 {
+		t.Fatalf("launches during the outage = %d, want 0", n)
+	}
+	if st, spawns, _ := srv.spawns.check(7); st != spawnAllowed || spawns != 0 {
+		t.Errorf("ledger after the outage = (%s, %d), want (allowed, 0)", st, spawns)
+	}
+	failing = false
+	reconcilePass(t, srv)
+	if n := len(rec.withVerb("launch")); n != 1 {
+		t.Errorf("launches after recovery = %d, want 1", n)
 	}
 }

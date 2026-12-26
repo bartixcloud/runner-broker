@@ -20,15 +20,49 @@ type groupInfo struct {
 	Workflows  []string
 }
 
-// groupListReply is the part of GET /orgs/{org}/actions/runner-groups the gate
-// reads. restricted_to_workflows is a pointer: a reply that lacks it is unknown,
-// never a group without a restriction.
+// runnerGroupEntry is one group of GET /orgs/{org}/actions/runner-groups as the
+// broker reads it. restricted_to_workflows is a pointer: a reply that lacks it
+// is unknown, never a group without a restriction.
+type runnerGroupEntry struct {
+	Name                  string   `json:"name"`
+	ID                    int      `json:"id"`
+	RestrictedToWorkflows *bool    `json:"restricted_to_workflows"`
+	SelectedWorkflows     []string `json:"selected_workflows"`
+}
+
+// groupListReply is the list endpoint's envelope.
 type groupListReply struct {
-	RunnerGroups []struct {
-		Name                  string   `json:"name"`
-		RestrictedToWorkflows *bool    `json:"restricted_to_workflows"`
-		SelectedWorkflows     []string `json:"selected_workflows"`
-	} `json:"runner_groups"`
+	RunnerGroups []runnerGroupEntry `json:"runner_groups"`
+}
+
+// maxGroupPages bounds the group walk, for the same reason as maxRunnerPages: a
+// partial list would turn "the group is on a later page" into "no such group".
+const maxGroupPages = 10
+
+// findRunnerGroup reads the org's runner groups, a page of listPage at a time
+// (GitHub's default of 30 would hide the groups behind the first page), until it
+// finds the one called name. An org with more groups than maxGroupPages pages is
+// an error, not a guess.
+func findRunnerGroup(token, name string) (runnerGroupEntry, error) {
+	for page := 1; page <= maxGroupPages; page++ {
+		raw, err := gh("GET", fmt.Sprintf("/orgs/%s/actions/runner-groups?per_page=%d&page=%d", target, listPage, page), token, nil)
+		if err != nil {
+			return runnerGroupEntry{}, err
+		}
+		var reply groupListReply
+		if err := json.Unmarshal(raw, &reply); err != nil {
+			return runnerGroupEntry{}, fmt.Errorf("runner-groups reply is not the expected JSON: %w", err)
+		}
+		for _, g := range reply.RunnerGroups {
+			if g.Name == name {
+				return g, nil
+			}
+		}
+		if len(reply.RunnerGroups) < listPage {
+			return runnerGroupEntry{}, fmt.Errorf("runner group %q not found in org %s", name, target)
+		}
+	}
+	return runnerGroupEntry{}, fmt.Errorf("org %s has more than %d runner groups: refusing a partial list", target, listPage*maxGroupPages)
 }
 
 // groupRunReply is the part of GET /repos/{repo}/actions/runs/{id} the gate
@@ -69,26 +103,16 @@ func (g *groupGate) group(token, name string) (groupInfo, error) {
 	if info, ok := g.groups[name]; ok {
 		return info, nil
 	}
-	raw, err := gh("GET", "/orgs/"+target+"/actions/runner-groups", token, nil)
+	rg, err := findRunnerGroup(token, name)
 	if err != nil {
 		return groupInfo{}, fmt.Errorf("cannot read runner group %q: %w", name, err)
 	}
-	var reply groupListReply
-	if err := json.Unmarshal(raw, &reply); err != nil {
-		return groupInfo{}, fmt.Errorf("runner-groups reply is not the expected JSON: %w", err)
+	if rg.RestrictedToWorkflows == nil {
+		return groupInfo{}, fmt.Errorf("runner group %q reply lacks restricted_to_workflows", name)
 	}
-	for _, rg := range reply.RunnerGroups {
-		if rg.Name != name {
-			continue
-		}
-		if rg.RestrictedToWorkflows == nil {
-			return groupInfo{}, fmt.Errorf("runner group %q reply lacks restricted_to_workflows", name)
-		}
-		info := groupInfo{Restricted: *rg.RestrictedToWorkflows, Workflows: rg.SelectedWorkflows}
-		g.groups[name] = info
-		return info, nil
-	}
-	return groupInfo{}, fmt.Errorf("runner group %q not found in org %s", name, target)
+	info := groupInfo{Restricted: *rg.RestrictedToWorkflows, Workflows: rg.SelectedWorkflows}
+	g.groups[name] = info
+	return info, nil
 }
 
 func (g *groupGate) run(token, repo string, runID int) (groupRunReply, error) {

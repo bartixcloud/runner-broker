@@ -99,7 +99,7 @@ func backendEnv(t *testing.T) {
 	swap(t, &memFloorBytes, 0)
 	swap(t, &pause, func(time.Duration) {})
 	ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "build-ephemeral", 42), nil
 		}
 		return []byte(`{"encoded_jit_config":"JIT-PAYLOAD"}`), nil

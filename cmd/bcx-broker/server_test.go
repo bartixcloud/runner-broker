@@ -336,7 +336,7 @@ func TestSafeSpawnSwallowsFailuresAndLogsWhy(t *testing.T) {
 	// The runner-group read (preflight) succeeds; the mint is what fails.
 	mintFails := func(err error) func(ghCall) ([]byte, error) {
 		return func(c ghCall) ([]byte, error) {
-			if strings.HasSuffix(c.path, "/runner-groups") {
+			if isGroupList(c.path) {
 				return groupsReply(t, "build-ephemeral", 42), nil
 			}
 			return nil, err
@@ -752,7 +752,7 @@ func TestRunServesOnTheUnixSocketWithNoTierSecrets(t *testing.T) {
 	lookup, sock := runEnv(t, buildOnlyTiers())
 	incusStub(t, incusOK)
 	ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "build-ephemeral", 42), nil
 		}
 		return []byte(`{"encoded_jit_config":"JIT"}`), nil
@@ -823,7 +823,7 @@ func postUnix(t *testing.T, sock string, payload map[string]any) {
 func TestRunDrainsInFlightSpawnsBeforeReturning(t *testing.T) {
 	lookup, sock := runEnv(t, buildOnlyTiers())
 	ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "build-ephemeral", 42), nil
 		}
 		return []byte(`{"encoded_jit_config":"JIT"}`), nil
@@ -864,7 +864,7 @@ func TestRunGivesUpDrainingAfterTheBound(t *testing.T) {
 	swap(t, &drainTimeout, 200*time.Millisecond)
 	lookup, sock := runEnv(t, buildOnlyTiers())
 	ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "build-ephemeral", 42), nil
 		}
 		return []byte(`{"encoded_jit_config":"JIT"}`), nil

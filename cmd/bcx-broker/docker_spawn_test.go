@@ -14,7 +14,7 @@ func dockerSpawnGH(t *testing.T) *[]ghCall {
 		case c.method == "GET" && c.path == "/repos/ekd-akd/reaktor":
 			return []byte(`{"default_branch":"main"}`), nil
 		}
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "Default", 1), nil
 		}
 		return []byte(`{"runner":{"id":321},"encoded_jit_config":"JIT"}`), nil

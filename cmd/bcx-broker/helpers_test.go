@@ -48,6 +48,15 @@ func mustJSON(t *testing.T, v any) []byte {
 	return b
 }
 
+// groupListPath is a request path without its query: the runner-group list is
+// asked for with and without paging parameters.
+func groupListPath(p string) string {
+	p, _, _ = strings.Cut(p, "?")
+	return p
+}
+
+func isGroupList(p string) bool { return strings.HasSuffix(groupListPath(p), "/runner-groups") }
+
 // groupsReply is a runner-groups reply holding one group.
 func groupsReply(t *testing.T, name string, id int) []byte {
 	t.Helper()

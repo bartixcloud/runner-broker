@@ -23,7 +23,7 @@ func TestHcloudSpawnDeletesTheJitRunnerWhenLaunchFails(t *testing.T) {
 	fake := &fakeBackend{admit: true, launchErr: errors.New("create failed")}
 	hcloudSpawnEnv(t, fake)
 	calls := ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "e2e-ephemeral", 42), nil
 		}
 		return []byte(`{"runner":{"id":321},"encoded_jit_config":"JIT"}`), nil
@@ -34,7 +34,7 @@ func TestHcloudSpawnDeletesTheJitRunnerWhenLaunchFails(t *testing.T) {
 		t.Fatalf("err = %v, want the launch error", err)
 	}
 	paths := ghPaths(*calls)
-	if len(paths) != 3 || paths[0] != "GET /orgs/alpha-org/actions/runner-groups" ||
+	if len(paths) != 3 || paths[0] != "GET /orgs/alpha-org/actions/runner-groups?per_page=100&page=1" ||
 		paths[1] != "POST /orgs/alpha-org/actions/runners/generate-jitconfig" ||
 		paths[2] != "DELETE /orgs/alpha-org/actions/runners/321" {
 		t.Errorf("gh calls = %v", paths)
@@ -57,7 +57,7 @@ func TestHcloudSpawnKeepsTheJitRunnerOnSuccess(t *testing.T) {
 	fake := &fakeBackend{admit: true}
 	hcloudSpawnEnv(t, fake)
 	calls := ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "e2e-ephemeral", 42), nil
 		}
 		return []byte(`{"runner":{"id":321},"encoded_jit_config":"JIT"}`), nil
@@ -87,7 +87,7 @@ func TestIncusSpawnDoesNotDeleteTheJitRunner(t *testing.T) {
 	swap(t, &tenantOwner, "alpha-org")
 	swap(t, &backends, map[backendKind]backend{backendIncus: fake})
 	calls := ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "build-ephemeral", 42), nil
 		}
 		return []byte(`{"runner":{"id":321},"encoded_jit_config":"JIT"}`), nil
@@ -125,7 +125,7 @@ func TestHcloudSpawnRemintsWhenTheBackendRenames(t *testing.T) {
 	hcloudSpawnEnv(t, fake)
 	mints := 0
 	calls := ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "e2e-ephemeral", 42), nil
 		}
 		if c.method == "POST" {

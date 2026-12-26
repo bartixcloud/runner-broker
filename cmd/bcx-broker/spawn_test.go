@@ -25,7 +25,7 @@ func spawnEnv(t *testing.T, reply func(c incusCall) (string, string, int)) *incu
 	swap(t, &availableBytes, func() (uint64, error) { return 1 << 60, nil })
 	swap(t, &pause, func(time.Duration) {})
 	ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return mustJSON(t, map[string]any{"runner_groups": []any{
 				map[string]any{"name": "build-ephemeral", "id": 42, "restricted_to_workflows": false},
 				map[string]any{"name": "infra-ephemeral", "id": 99, "restricted_to_workflows": false},
