@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -17,16 +18,18 @@ import (
 // idle runner: a queued job with no runner. Without a memory of what it already
 // did, it spawns the next one, forever (2026-12-25/26: about 65 servers).
 //
-// The ledger remembers, per job id, how many runners were launched for it. The
-// count is persisted because a restart (a deploy, a crash under Restart=on-failure)
-// runs a reconcile pass at once, so an in-memory count would reset exactly when
-// the loop needs it.
+// The ledger remembers, per job id, the runners launched for it that nobody has
+// used yet. A runner counts against its job until it is seen working: GitHub
+// hands an idle runner ANY queued job of its labels, not the one it was named
+// for, so a runner that took another job was not wasted and is credited back
+// (credit). What stays charged is exactly "launched and never worked", which is
+// the loop. The record is persisted because a restart (a deploy, a crash under
+// Restart=on-failure) runs a reconcile pass at once, so an in-memory count would
+// reset exactly when the loop needs it.
 const (
-	// maxSpawnsPerJob is how many runners one job may cause. A job legitimately
-	// needs more than one only when an idle runner of its tier took a different
-	// job (GitHub assigns by label, not by the job a runner was named for), which
-	// the idle count already makes rare; three leaves room for that and bounds
-	// the cost of any cause nobody anticipated.
+	// maxSpawnsPerJob is how many launched-but-never-used runners one job may
+	// have outstanding. Used runners are credited back, so this bounds only the
+	// waste of any cause nobody anticipated, not a deep queue.
 	maxSpawnsPerJob = 3
 	// spawnBackoffBase is the wait after the first launch before a second one
 	// may start; it doubles with every further launch.
@@ -66,12 +69,17 @@ func (s spawnState) String() string {
 	}
 }
 
-// spawnRecord is what the ledger keeps of one job.
+// spawnRecord is what the ledger keeps of one job: the names of the runners
+// launched for it that have not been seen working (an empty name is a launch
+// that was recorded but whose runner name is not known yet), and when the last
+// one started.
 type spawnRecord struct {
-	Spawns int       `json:"spawns"`
-	Last   time.Time `json:"last"`
-	Tier   string    `json:"tier"`
+	Runners []string  `json:"runners"`
+	Last    time.Time `json:"last"`
+	Tier    string    `json:"tier"`
 }
+
+func (r spawnRecord) spawns() int { return len(r.Runners) }
 
 // ledgerFile is the persisted form.
 type ledgerFile struct {
@@ -118,7 +126,7 @@ func (l *spawnLedger) open(path string) error {
 			return fmt.Errorf("spawn ledger %s has version %d, want %d", path, f.Version, ledgerVersion)
 		}
 		for id, r := range f.Jobs {
-			if id < 1 || r.Spawns < 1 || r.Last.IsZero() {
+			if id < 1 || r.spawns() < 1 || r.Last.IsZero() {
 				return fmt.Errorf("spawn ledger %s has an invalid record for job %d", path, id)
 			}
 			jobs[id] = r
@@ -185,14 +193,14 @@ func (l *spawnLedger) stateLocked(jobID int) (st spawnState, spawns int, retryAt
 	if !ok {
 		return spawnAllowed, 0, time.Time{}
 	}
-	if r.Spawns >= maxSpawnsPerJob {
-		return spawnExhausted, r.Spawns, time.Time{}
+	if r.spawns() >= maxSpawnsPerJob {
+		return spawnExhausted, r.spawns(), time.Time{}
 	}
-	retryAt = r.Last.Add(spawnBackoffBase << (r.Spawns - 1))
+	retryAt = r.Last.Add(spawnBackoffBase << (r.spawns() - 1))
 	if l.clock().Before(retryAt) {
-		return spawnBackoff, r.Spawns, retryAt
+		return spawnBackoff, r.spawns(), retryAt
 	}
-	return spawnAllowed, r.Spawns, time.Time{}
+	return spawnAllowed, r.spawns(), time.Time{}
 }
 
 // check says whether another runner may be launched for jobID.
@@ -205,13 +213,21 @@ func (l *spawnLedger) check(jobID int) (spawnState, int, time.Time) {
 // errSpawnRefused means the ledger no longer allows a launch for the job.
 var errSpawnRefused = errors.New("spawn ledger refuses another runner for this job")
 
-// begin records a launch for jobID before it happens and returns the function
-// that takes the record back. The write comes first so a crash between the
-// launch and the write cannot leave a runner the ledger never heard of; the
-// caller calls undo when nothing was launched (a refused reservation, a failed
-// mint or launch), because only a runner that exists counts against the job. A
-// write that fails refuses the launch: an unbounded spawn is worse than a late one.
-func (l *spawnLedger) begin(jobID int, tier string) (undo func(), err error) {
+// launchTicket is the ledger's hold on one launch in progress.
+type launchTicket struct {
+	l     *spawnLedger
+	jobID int
+	prev  spawnRecord
+	had   bool
+}
+
+// begin records a launch for jobID before it happens. The write comes first so
+// a crash between the launch and the write cannot leave a runner the ledger
+// never heard of. The caller then calls Confirm with the runner's name, or Undo
+// when nothing was launched (a refused reservation, a failed mint or launch),
+// because only a runner that exists counts against the job. A write that fails
+// refuses the launch: an unbounded spawn is worse than a late one.
+func (l *spawnLedger) begin(jobID int, tier string) (*launchTicket, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if st, _, _ := l.stateLocked(jobID); st != spawnAllowed {
@@ -221,26 +237,91 @@ func (l *spawnLedger) begin(jobID int, tier string) (undo func(), err error) {
 		l.jobs = map[int]spawnRecord{}
 	}
 	prev, had := l.jobs[jobID]
-	l.jobs[jobID] = spawnRecord{Spawns: prev.Spawns + 1, Last: l.clock(), Tier: tier}
-	restore := func() {
-		if had {
-			l.jobs[jobID] = prev
-		} else {
-			delete(l.jobs, jobID)
-		}
-	}
+	l.jobs[jobID] = spawnRecord{Runners: append(slices.Clone(prev.Runners), ""), Last: l.clock(), Tier: tier}
+	tk := &launchTicket{l: l, jobID: jobID, prev: prev, had: had}
 	if err := l.persistLocked(); err != nil {
-		restore()
+		tk.restoreLocked()
 		return nil, fmt.Errorf("cannot record the launch for job %d: %w", jobID, err)
 	}
-	return func() {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		restore()
-		if err := l.persistLocked(); err != nil {
-			logf("ERROR", "spawn ledger: cannot take back the record of job %d: %v", jobID, err)
+	return tk, nil
+}
+
+func (tk *launchTicket) restoreLocked() {
+	if tk.had {
+		tk.l.jobs[tk.jobID] = tk.prev
+	} else {
+		delete(tk.l.jobs, tk.jobID)
+	}
+}
+
+// Undo takes the record of a launch that produced no runner back.
+func (tk *launchTicket) Undo() {
+	tk.l.mu.Lock()
+	defer tk.l.mu.Unlock()
+	tk.restoreLocked()
+	if err := tk.l.persistLocked(); err != nil {
+		logf("ERROR", "spawn ledger: cannot take back the record of job %d: %v", tk.jobID, err)
+	}
+}
+
+// Confirm names the runner the launch produced, so a later sighting of that
+// runner working can be credited. A name that cannot be persisted is only a
+// lost credit: the unnamed record already counts.
+func (tk *launchTicket) Confirm(name string) {
+	tk.l.mu.Lock()
+	defer tk.l.mu.Unlock()
+	r, ok := tk.l.jobs[tk.jobID]
+	if !ok {
+		return
+	}
+	runners := slices.Clone(r.Runners)
+	if i := slices.Index(runners, ""); i >= 0 {
+		runners[i] = name
+		r.Runners = runners
+		tk.l.jobs[tk.jobID] = r
+	}
+	if err := tk.l.persistLocked(); err != nil {
+		logf("ERROR", "spawn ledger: cannot record runner %s of job %d: %v", name, tk.jobID, err)
+	}
+}
+
+// credit removes the named runners from their jobs' records: they were seen
+// working, so they were not wasted. A name the ledger does not hold is ignored,
+// which makes crediting idempotent (a webhook and a reconcile pass may both
+// report the same runner).
+func (l *spawnLedger) credit(names ...string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	changed := false
+	for _, name := range names {
+		if name == "" {
+			continue
 		}
-	}, nil
+		jobID, ok := jobIDFromInstanceName(name)
+		if !ok {
+			continue
+		}
+		r, held := l.jobs[jobID]
+		if !held {
+			continue
+		}
+		i := slices.Index(r.Runners, name)
+		if i < 0 {
+			continue
+		}
+		r.Runners = slices.Delete(slices.Clone(r.Runners), i, i+1)
+		if len(r.Runners) == 0 {
+			delete(l.jobs, jobID)
+		} else {
+			l.jobs[jobID] = r
+		}
+		changed = true
+	}
+	if changed {
+		if err := l.persistLocked(); err != nil {
+			logf("ERROR", "spawn ledger: cannot record a credit: %v", err)
+		}
+	}
 }
 
 // shouldWarn reports whether the refusal named key (job and reason) is due a log

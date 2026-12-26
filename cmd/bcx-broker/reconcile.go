@@ -360,30 +360,56 @@ func (s *server) reconcileOnce(ctx context.Context, token string) {
 		logf("ERROR", "reconcile: %v", err)
 		return
 	}
+	type candidate struct {
+		job queuedJob
+		t   string
+	}
+	var cands []candidate
+	for _, j := range jobs {
+		if dec := decideJobAction(j.Labels, j.Repo, s.tiers, ""); dec.action == actionSpawn {
+			cands = append(cands, candidate{j, dec.tier})
+		}
+	}
+	if len(cands) == 0 {
+		return
+	}
+	// Spawning on a guess about which runners are busy is the bug this count
+	// exists to avoid; an unreadable list waits for the next pass. The same list
+	// credits the runners seen working to their jobs' spawn records, and must
+	// come before the ledger filter below: a job blocked only because its used
+	// runners were never credited would never recover.
+	busy, err := s.busyAll(token)
+	if err != nil {
+		logf("ERROR", "reconcile: %v", err)
+		return
+	}
+	for name := range busy {
+		s.spawns.credit(name)
+	}
 	// A job the broker will not launch for (its runner group never assigns it, or
-	// it already cost its share of runners) is not demand. Left in, it would stay
-	// in `queued` below and hide one idle runner of its tier from the jobs that
-	// do need it, or tempt a spawn for them beyond the shortfall.
+	// its runners were never used) is not demand. Left in, it would stay in
+	// `queued` below and hide one idle runner of its tier from the jobs that do
+	// need it, or tempt a spawn for them beyond the shortfall. A job that only
+	// waits out its backoff stays demand, but gets no spawn this pass.
 	gate := newGroupGate()
 	wanted := make(map[string][]queuedJob)
-	for _, j := range jobs {
-		dec := decideJobAction(j.Labels, j.Repo, s.tiers, "")
-		if dec.action != actionSpawn || !s.mayLaunch(token, gate, j.ID, j.RunID, dec.tier, j.Repo) {
+	waiting := make(map[int]struct{})
+	for _, c := range cands {
+		switch s.mayLaunch(token, gate, c.job.ID, c.job.RunID, c.t, c.job.Repo) {
+		case launchOK:
+		case launchWait:
+			waiting[c.job.ID] = struct{}{}
+		case launchBlocked:
 			continue
+		default:
+			panic("unknown launch verdict")
 		}
-		wanted[dec.tier] = append(wanted[dec.tier], j)
+		wanted[c.t] = append(wanted[c.t], c.job)
 	}
 	if len(wanted) == 0 {
 		return
 	}
 	names, err := runningRunnersAll(s.tiers)
-	if err != nil {
-		logf("ERROR", "reconcile: %v", err)
-		return
-	}
-	// Spawning on a guess about which runners are busy is the bug this count
-	// exists to avoid; an unreadable list waits for the next pass.
-	busy, err := s.busyAll(token)
 	if err != nil {
 		logf("ERROR", "reconcile: %v", err)
 		return
@@ -394,6 +420,9 @@ func (s *server) reconcileOnce(ctx context.Context, token string) {
 		for _, j := range queued {
 			if short <= 0 || ctx.Err() != nil {
 				break
+			}
+			if _, wait := waiting[j.ID]; wait {
+				continue // its runner launched a moment ago (counted in idle) or it backs off
 			}
 			launchLock.Lock()
 			_, inFlight := claimed[j.ID]

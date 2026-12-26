@@ -687,13 +687,14 @@ var brokerEnvNames = []string{"BROKER_TENANT", "BROKER_TARGET_KIND", "BROKER_TAR
 	"BROKER_HCLOUD_TOKEN_FILE", "BROKER_STATE_DIR"}
 
 // waitNoReservations blocks until every spawn that reserved a slot has released
-// it, i.e. has fully returned.
+// it and given up its job claim, i.e. has fully returned. The claim goes last:
+// after the reservation the spawn still records its runner in the ledger.
 func waitNoReservations(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		launchLock.Lock()
-		n := reserved["build"]
+		n := reserved["build"] + len(claimed)
 		launchLock.Unlock()
 		if n == 0 {
 			return

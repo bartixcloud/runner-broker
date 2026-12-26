@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,6 +46,15 @@ func newFakeClock() *fakeClock { return &fakeClock{t: time.Date(2026, 12, 25, 20
 func (c *fakeClock) Now() time.Time          { return c.t }
 func (c *fakeClock) Advance(d time.Duration) { c.t = c.t.Add(d) }
 
+// unused is a record of n runners launched for job and never seen working.
+func unused(job, n int, last time.Time) spawnRecord {
+	r := spawnRecord{Last: last, Tier: "build"}
+	for i := 0; i < n; i++ {
+		r.Runners = append(r.Runners, fmt.Sprintf("ci-build-%d-aaaaa%d", job, i))
+	}
+	return r
+}
+
 func warnings(logs string, substr string) int {
 	n := 0
 	for _, l := range lines(logs) {
@@ -78,7 +88,7 @@ func TestReconcileDoesNotRespawnForeverForAJobNoRunnerTakes(t *testing.T) {
 	if n := warnings(logs.String(), "REFUSE job 7"); n < 1 {
 		t.Errorf("no WARNING names the refused job: %q", logs.String())
 	}
-	if !strings.Contains(logs.String(), "none took it (limit 3)") {
+	if !strings.Contains(logs.String(), "none was ever seen working (limit 3)") {
 		t.Errorf("the refusal does not say why: %q", logs.String())
 	}
 }
@@ -156,7 +166,7 @@ func TestSpawnLedgerDoesNotCountAFailedMint(t *testing.T) {
 func TestReconcileDoesNotCountAnExhaustedJobAsDemand(t *testing.T) {
 	rec := countEnv(t, fixed(1, 2), fixed("ci-build-9-aaaaaa"), func() []ghRunner { return nil })
 	srv := newServer(fakeTokens{token: "tok"})
-	srv.spawns.jobs = map[int]spawnRecord{2: {Spawns: maxSpawnsPerJob, Last: time.Now(), Tier: "build"}}
+	srv.spawns.jobs = map[int]spawnRecord{2: unused(2, maxSpawnsPerJob, time.Now())}
 	reconcilePass(t, srv)
 	if n := len(rec.withVerb("launch")); n != 0 {
 		t.Fatalf("launches = %d, want 0: the idle runner covers job 1 and job 2 is blocked", n)
@@ -169,7 +179,7 @@ func TestSafeSpawnRunRefusesAnExhaustedJob(t *testing.T) {
 	logs := captureLog(t)
 	rec := spawnEnv(t, nil)
 	srv := newServer(fakeTokens{token: "tok"})
-	srv.spawns.jobs = map[int]spawnRecord{7: {Spawns: maxSpawnsPerJob, Last: time.Now().Add(-time.Hour), Tier: "build"}}
+	srv.spawns.jobs = map[int]spawnRecord{7: unused(7, maxSpawnsPerJob, time.Now().Add(-time.Hour))}
 	srv.safeSpawnRun(7, 100, "build", "alpha-org/app")
 	if n := len(rec.withVerb("launch")); n != 0 {
 		t.Fatalf("launches = %d, want 0", n)
@@ -186,7 +196,7 @@ func TestRefusalsAreLoggedOncePerWindow(t *testing.T) {
 	srv := newServer(fakeTokens{token: "tok"})
 	clock := newFakeClock()
 	srv.spawns.now = clock.Now
-	srv.spawns.jobs = map[int]spawnRecord{7: {Spawns: maxSpawnsPerJob, Last: clock.Now(), Tier: "build"}}
+	srv.spawns.jobs = map[int]spawnRecord{7: unused(7, maxSpawnsPerJob, clock.Now())}
 	for i := 0; i < 10; i++ {
 		reconcilePass(t, srv)
 		clock.Advance(30 * time.Second)
@@ -238,9 +248,11 @@ func TestSpawnLedgerSurvivesARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < maxSpawnsPerJob; i++ {
-		if _, err := first.begin(7, "e2e"); err != nil {
+		tk, err := first.begin(7, "e2e")
+		if err != nil {
 			t.Fatalf("launch %d: %v", i+1, err)
 		}
+		tk.Confirm(fmt.Sprintf("ci-e2e-7-aaaaa%d", i))
 		clock.Advance(time.Hour)
 	}
 	if _, err := first.begin(7, "e2e"); !errors.Is(err, errSpawnRefused) {
@@ -254,6 +266,10 @@ func TestSpawnLedgerSurvivesARestart(t *testing.T) {
 	}
 	if st, spawns, _ := second.check(7); st != spawnExhausted || spawns != maxSpawnsPerJob {
 		t.Errorf("after restart = (%s, %d), want (exhausted, %d)", st, spawns, maxSpawnsPerJob)
+	}
+	second.credit("ci-e2e-7-aaaaa1") // a credit survives the restart too
+	if st, spawns, _ := second.check(7); st != spawnAllowed || spawns != maxSpawnsPerJob-1 {
+		t.Errorf("after crediting one runner = (%s, %d), want (allowed, %d)", st, spawns, maxSpawnsPerJob-1)
 	}
 	if st, _, _ := second.check(8); st != spawnAllowed {
 		t.Errorf("an unrelated job after restart = %s, want allowed", st)
@@ -338,14 +354,14 @@ func TestSpawnLedgerRefusesALaunchItCannotRecord(t *testing.T) {
 
 func TestSpawnLedgerUndoTakesTheRecordBack(t *testing.T) {
 	var l spawnLedger
-	undo, err := l.begin(7, "e2e")
+	tk, err := l.begin(7, "e2e")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, spawns, _ := l.check(7); spawns != 1 {
 		t.Fatalf("spawns = %d, want 1", spawns)
 	}
-	undo()
+	tk.Undo()
 	if _, spawns, _ := l.check(7); spawns != 0 {
 		t.Errorf("spawns after undo = %d, want 0", spawns)
 	}
@@ -407,8 +423,10 @@ func restrictedGroup(t *testing.T, workflows ...string) []byte {
 }
 
 // runDoc is GET /repos/{repo}/actions/runs/{id}. The real shape was read from
-// kolbeapp-de/lernstanderfassung: path carries no @ref, and a workflow_run run
-// reports the triggering run's branch as head_branch.
+// kolbeapp-de/lernstanderfassung: path carries no @ref and referenced_workflows
+// is empty. That a workflow_run run keeps the triggering run's branch in
+// head_branch is not verified here (the runs read all had branch main); the gate
+// does not depend on it, because it judges that event at the default branch.
 type runDoc struct {
 	event, branch, path string
 	pullRequest         int
@@ -611,5 +629,102 @@ func TestGroupRefusalIsNotACancel(t *testing.T) {
 		if c.method != "GET" {
 			t.Errorf("a refused job must cost only reads, got %s %s", c.method, c.path)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// runners that were used are not wasted
+// ---------------------------------------------------------------------------
+
+// GitHub hands an idle runner any queued job of its labels, so with a queue
+// deeper than the free slots a job can have several runners launched "for" it
+// that all serve other jobs. Those are credited back once seen working; the
+// job must never be locked out for it.
+func TestUsedRunnersAreCreditedBackSoAJobNeverLocksItselfOut(t *testing.T) {
+	logs := captureLog(t)
+	var vms []string
+	var runners []ghRunner
+	rec := countEnv(t, fixed(7), func() []string { return vms }, func() []ghRunner { return runners })
+	srv := newServer(fakeTokens{token: "tok"})
+	clock := newFakeClock()
+	srv.spawns.now = clock.Now
+
+	const cycles = maxSpawnsPerJob + 2
+	for i := 0; i < cycles; i++ {
+		clock.Advance(5 * time.Minute) // past any backoff
+		vms, runners = nil, nil
+		reconcilePass(t, srv)
+		launch := rec.withVerb("launch")
+		if len(launch) == 0 {
+			t.Fatalf("cycle %d: nothing launched for a queued job with no runner", i+1)
+		}
+		name := launch[len(launch)-1].argv[5]
+		// The runner took another job: it is listed and busy, then it is gone.
+		vms, runners = []string{name}, []ghRunner{{name, "online", true}}
+		reconcilePass(t, srv)
+	}
+	if n := len(rec.withVerb("launch")); n <= maxSpawnsPerJob {
+		t.Errorf("launches = %d over %d cycles, want more than the cap of %d: used runners must not count", n, cycles, maxSpawnsPerJob)
+	}
+	if strings.Contains(logs.String(), "REFUSE") {
+		t.Errorf("a job whose runners all worked was refused: %q", logs.String())
+	}
+}
+
+func TestAWebhookThatShowsARunnerWorkingCreditsIt(t *testing.T) {
+	srv, _ := completedEnv(t)
+	srv.spawns.jobs = map[int]spawnRecord{7: unused(7, 2, time.Now())}
+	for _, action := range []string{"in_progress", "completed"} {
+		ev := completedEvent("ci-build-7-aaaaa0", "alpha-org/app")
+		ev["action"] = action
+		postJob(t, srv, ev)
+		srv.wg.Wait()
+		// One runner credited by the first event; the second names it again (idempotent).
+		if _, spawns, _ := srv.spawns.check(7); spawns != 1 {
+			t.Errorf("after %s: spawns = %d, want 1", action, spawns)
+		}
+	}
+}
+
+// A job that has just had a runner launched (still booting, or backing off) is
+// ordinary demand, not a refusal: it must not hide another job's need behind it
+// and must not produce a WARNING.
+func TestABackingOffJobIsDemandAndNotAWarning(t *testing.T) {
+	logs := captureLog(t)
+	clock := newFakeClock()
+	rec := countEnv(t, fixed(1, 2), fixed("ci-build-1-aaaaa0"), func() []ghRunner { return nil })
+	srv := newServer(fakeTokens{token: "tok"})
+	srv.spawns.now = clock.Now
+	srv.spawns.jobs = map[int]spawnRecord{1: {Runners: []string{"ci-build-1-aaaaa0"}, Last: clock.Now(), Tier: "build"}}
+
+	reconcilePass(t, srv)
+	launch := rec.withVerb("launch")
+	if len(launch) != 1 || !strings.Contains(launch[0].argv[5], "ci-build-2-") {
+		t.Fatalf("launches = %v, want exactly one, for job 2: job 1's booting runner covers job 1", launch)
+	}
+	if strings.Contains(logs.String(), "WARNING") {
+		t.Errorf("a healthy booting job produced a warning: %q", logs.String())
+	}
+}
+
+func TestAHealthyBootingJobProducesNoWarningAcrossPasses(t *testing.T) {
+	logs := captureLog(t)
+	var vms []string
+	rec := countEnv(t, fixed(7), func() []string { return vms }, func() []ghRunner { return nil })
+	srv := newServer(fakeTokens{token: "tok"})
+	clock := newFakeClock()
+	srv.spawns.now = clock.Now
+	reconcilePass(t, srv)
+	vms = []string{rec.withVerb("launch")[0].argv[5]} // booting
+	clock.Advance(30 * time.Second)
+	reconcilePass(t, srv)
+	vms = nil // gone before the backoff is over: still no warning, and no second launch
+	clock.Advance(30 * time.Second)
+	reconcilePass(t, srv)
+	if n := len(rec.withVerb("launch")); n != 1 {
+		t.Errorf("launches = %d, want 1", n)
+	}
+	if strings.Contains(logs.String(), "WARNING") {
+		t.Errorf("unexpected warning: %q", logs.String())
 	}
 }

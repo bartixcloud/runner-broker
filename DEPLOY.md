@@ -81,15 +81,26 @@ it after 24 h or someone cancels it.
   `restricted_to_workflows`, or an unparseable entry with no match means "cannot tell" and also
   refuses. Repo-registered tiers and user tenants have no group and skip it. It needs no new App
   permission (the broker already lists the org's runner groups and reads runs).
-- **Spawn ledger.** Any other cause is bounded by counting launches per job: at most 3 runners per
-  job, the second no sooner than 2 min and the third 4 min after the previous one. Only a runner
-  that was actually launched counts (a refused reservation, mint or launch error does not). The
-  count lives in `/var/lib/bcx-broker/<tenant>.spawns.json` (mode 0600, written atomically before
-  each launch, records dropped after 48 h) so a restart does not reset it. An unreadable,
-  corrupt or unwritable ledger stops the unit; a launch whose record cannot be written is
-  refused. `BROKER_STATE_DIR` overrides the directory (absolute path); the unit's
-  `StateDirectory=bcx-broker` creates the default, so a rollout needs the new unit file and a
-  `systemctl daemon-reload`, not only the binary.
+- **Spawn ledger.** Any other cause is bounded by counting, per job, the runners launched for it
+  that were never seen working: at most 3, the second no sooner than 2 min and the third 4 min
+  after the previous launch. A runner seen busy (a `workflow_job` `in_progress` or `completed`
+  webhook naming it, or the reconciler's busy-runner list) is credited back, because GitHub gives
+  an idle runner any queued job of its labels and a deep queue must not lock a job out. Only a
+  runner that was actually launched counts (a refused reservation, mint or launch error does not).
+  A job still inside its backoff is normal demand (INFO line, no spawn); a job at the limit is
+  refused (WARNING, and no longer counted as demand). The record lives in
+  `/var/lib/bcx-broker/<tenant>.spawns.json` (mode 0600, written atomically before each launch,
+  dropped after 48 h) so a restart does not reset it. An unreadable, corrupt or unwritable ledger
+  stops the unit; a launch whose record cannot be written is refused. `BROKER_STATE_DIR`
+  overrides the directory (absolute path); the unit's `StateDirectory=bcx-broker` creates the
+  default, so a rollout needs the new unit file and a `systemctl daemon-reload`, not only the
+  binary.
+
+**Not a systemd host (`ekd-akd/runner-broker-akd`).** That container runs this broker read-only
+with tmpfs only for `/etc/bartixcloud` and `/run`, and sets no `BROKER_STATE_DIR`. The first
+commit with the ledger would stop it at start (`spawn ledger ... not writable`). Before its
+`RUNNER_BROKER_REF` moves past this change, its compose needs a writable state directory
+(`BROKER_STATE_DIR`, a volume if the cap should survive recreating the container).
 
 Both bounds also keep a refused job out of the reconciler's demand count, so it cannot make an
 unrelated job spawn an extra runner.

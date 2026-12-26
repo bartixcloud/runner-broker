@@ -162,6 +162,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeReply(w, http.StatusBadRequest, "bad json")
 		return
 	}
+	// A runner seen working is not a wasted one: credit it to its job's spawn
+	// record before anything below can return (spawnledger.go).
+	if ev.Action == "in_progress" || ev.Action == "completed" {
+		h.srv.spawns.credit(ev.WorkflowJob.RunnerName)
+	}
 	if ev.Action == "completed" {
 		h.completed(w, ev)
 		return
@@ -319,7 +324,7 @@ func (s *server) safeSpawnRun(jobID, runID int, t, repoFullName string) {
 			panic(fmt.Sprintf("unknown gate verdict %d", verdict))
 		}
 	}
-	if !s.mayLaunch(orgToken, newGroupGate(), jobID, runID, t, repoFullName) {
+	if s.mayLaunch(orgToken, newGroupGate(), jobID, runID, t, repoFullName) != launchOK {
 		return
 	}
 	token, err := src.Get()
@@ -328,14 +333,16 @@ func (s *server) safeSpawnRun(jobID, runID int, t, repoFullName string) {
 		return
 	}
 	// Recorded before the launch, taken back if no runner came of it: see begin.
-	undo, err := s.spawns.begin(jobID, t)
+	ticket, err := s.spawns.begin(jobID, t)
 	if err != nil {
 		logf("WARNING", "REFUSE job %d repo=%q tier=%s: %v", jobID, repoFullName, t, err)
 		return
 	}
 	name, err := spawn(token, jobID, t, s.tiers, s.secrets, repoFullName)
 	if name == "" {
-		undo() // refused reservation, abandoned or failed launch: no runner exists
+		ticket.Undo() // refused reservation, abandoned or failed launch: no runner exists
+	} else {
+		ticket.Confirm(name)
 	}
 	if err != nil {
 		var he *httpError
@@ -347,29 +354,43 @@ func (s *server) safeSpawnRun(jobID, runID int, t, repoFullName string) {
 	}
 }
 
+// launchVerdict is the closed set of mayLaunch answers.
+type launchVerdict int
+
+const (
+	launchOK      launchVerdict = iota // start a runner
+	launchWait                         // a runner was started for it a moment ago; look again later. Still demand.
+	launchBlocked                      // do not start one, and do not count the job as demand
+)
+
 // mayLaunch is the broker's answer to "is another runner for this job worth
-// starting", for both the webhook path and the reconciler. It refuses, with one
-// WARNING per job and reason (repeated at most every warnEvery), when
+// starting", for both the webhook path and the reconciler.
+//
+// launchBlocked, with one WARNING per job and reason (repeated at most every
+// warnEvery), when
 //
 //   - the runner group GitHub assigns from would never hand this run's job to the
 //     runner (rungroup.go), or the broker cannot tell (fail closed), or
-//   - the job already caused maxSpawnsPerJob runners that nobody used, or the
-//     last one is too recent (spawnledger.go).
+//   - the job already has maxSpawnsPerJob launched runners nobody used
+//     (spawnledger.go).
 //
-// A refused job is not cancelled: it is not malicious, and cancelling takes the
+// launchWait, quietly (INFO), when the last runner for the job is too recent: the
+// job is normal demand, a launch just has to wait out the backoff.
+//
+// A blocked job is not cancelled: it is not malicious, and cancelling takes the
 // whole run, jobs on other runners included. It stays queued and GitHub ends it
 // after 24 h, or a person cancels it.
-func (s *server) mayLaunch(orgToken string, gate *groupGate, jobID, runID int, t, repoFullName string) bool {
+func (s *server) mayLaunch(orgToken string, gate *groupGate, jobID, runID int, t, repoFullName string) launchVerdict {
 	switch st, spawns, retryAt := s.spawns.check(jobID); st {
 	case spawnAllowed:
 	case spawnBackoff:
-		s.refuse(jobID, "backoff", "REFUSE job %d repo=%q tier=%s: %d runner(s) launched for it so far, none took it; next launch not before %s",
+		s.note(jobID, "backoff", "job %d repo=%q tier=%s: %d runner(s) launched for it and not yet seen working; next launch not before %s",
 			jobID, repoFullName, t, spawns, retryAt.UTC().Format("15:04:05Z"))
-		return false
+		return launchWait
 	case spawnExhausted:
-		s.refuse(jobID, "exhausted", "REFUSE job %d repo=%q tier=%s: %d runner(s) launched for it, none took it (limit %d); not launching another — "+
+		s.refuse(jobID, "exhausted", "REFUSE job %d repo=%q tier=%s: %d runner(s) launched for it and none was ever seen working (limit %d); not launching another — "+
 			"fix the cause or cancel the run", jobID, repoFullName, t, spawns, maxSpawnsPerJob)
-		return false
+		return launchBlocked
 	default:
 		panic(fmt.Sprintf("unknown spawn state %d", st))
 	}
@@ -377,14 +398,21 @@ func (s *server) mayLaunch(orgToken string, gate *groupGate, jobID, runID int, t
 	case gateAdmit:
 	case gateReject:
 		s.refuse(jobID, "group", "REFUSE job %d repo=%q tier=%s: no runner of this tier will be assigned it: %s", jobID, repoFullName, t, gateReason(why))
-		return false
+		return launchBlocked
 	case gateUnknown:
 		s.refuse(jobID, "group-unknown", "REFUSE job %d repo=%q tier=%s: cannot tell whether the runner group would assign it (%s) — not launching", jobID, repoFullName, t, gateReason(why))
-		return false
+		return launchBlocked
 	default:
 		panic(fmt.Sprintf("unknown gate verdict %d", verdict))
 	}
-	return true
+	return launchOK
+}
+
+// note is refuse at INFO: a backoff is routine, not a refusal.
+func (s *server) note(jobID int, reason, format string, args ...any) {
+	if s.spawns.shouldWarn(fmt.Sprintf("%d/%s", jobID, reason)) {
+		logf("INFO", format, args...)
+	}
 }
 
 // refuse logs a refusal as a WARNING, once per job and reason for warnEvery.

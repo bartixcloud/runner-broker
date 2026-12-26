@@ -127,19 +127,14 @@ func (g *groupGate) defaultBranch(token, repo string) (string, error) {
 // event. Only events whose ref is known are mapped; any other is unknown, which
 // the caller treats as "do not spawn", never as "assume it matches".
 //
-//   - workflow_dispatch, push: the ref the event ran on (a push also covers tags;
-//     head_branch holds the tag name then).
+//   - workflow_dispatch, push: the ref the event ran on. Either can be a tag, and
+//     head_branch then holds the tag name, so both spellings are tried.
 //   - schedule, workflow_run, repository_dispatch: always the default branch, not
 //     head_branch (for workflow_run that is the triggering run's branch).
 //   - pull_request: refs/pull/<n>/merge.
 func (g *groupGate) workflowRefs(token, repo string, run groupRunReply) ([]string, error) {
 	switch run.Event {
-	case "workflow_dispatch":
-		if run.HeadBranch == "" {
-			return nil, fmt.Errorf("run has no head_branch")
-		}
-		return withSHA([]string{"refs/heads/" + run.HeadBranch}, run.HeadSHA), nil
-	case "push":
+	case "workflow_dispatch", "push":
 		if run.HeadBranch == "" {
 			return nil, fmt.Errorf("run has no head_branch")
 		}
