@@ -417,27 +417,17 @@ func runnerGroupID(token, groupName string) (int, error) {
 	if id, ok := groupIDCache[key]; ok {
 		return id, nil
 	}
-	raw, err := gh("GET", "/orgs/"+target+"/actions/runner-groups", token, nil)
+	g, err := findRunnerGroup(token, groupName)
 	if err != nil {
 		return 0, err
 	}
-	var reply runnerGroupsReply
-	if err := json.Unmarshal(raw, &reply); err != nil {
-		return 0, fmt.Errorf("runner-groups reply is not the expected JSON: %w", err)
+	// A group without a usable id would otherwise be cached as 0 for the
+	// life of the process and every jitconfig request would carry it.
+	if g.ID < 1 {
+		return 0, fmt.Errorf("runner group %q in org %s has no positive id (got %d)", groupName, target, g.ID)
 	}
-	for _, g := range reply.RunnerGroups {
-		if g.Name != groupName {
-			continue
-		}
-		// A group without a usable id would otherwise be cached as 0 for the
-		// life of the process and every jitconfig request would carry it.
-		if g.ID < 1 {
-			return 0, fmt.Errorf("runner group %q in org %s has no positive id (got %d)", groupName, target, g.ID)
-		}
-		groupIDCache[key] = g.ID
-		return g.ID, nil
-	}
-	return 0, fmt.Errorf("runner group %q not found in org %s", groupName, target)
+	groupIDCache[key] = g.ID
+	return g.ID, nil
 }
 
 // runnerGroupIDFor is the group a tier's runners join. A repo runner has no
@@ -451,15 +441,6 @@ func runnerGroupIDFor(token string, t tier) (int, error) {
 	default:
 		panic(fmt.Sprintf("unknown register kind %d", t.RegisterAt))
 	}
-}
-
-// runnerGroupsReply is the part of GET /orgs/{org}/actions/runner-groups the
-// broker reads. A missing field decodes to its zero value, so callers validate.
-type runnerGroupsReply struct {
-	RunnerGroups []struct {
-		Name string `json:"name"`
-		ID   int    `json:"id"`
-	} `json:"runner_groups"`
 }
 
 // jitRequest is the generate-jitconfig request body.

@@ -46,7 +46,7 @@ func reconcileStubRunners(t *testing.T, repos map[string][]int, jobsOf func(repo
 				list = []ghRunner{}
 			}
 			return mustJSON(t, map[string]any{"total_count": len(list), "runners": list}), nil
-		case strings.HasSuffix(c.path, "/runner-groups"):
+		case isGroupList(c.path):
 			return groupsReply(t, "build-ephemeral", 42), nil
 		case strings.HasPrefix(c.path, "/orgs/alpha-org/repos"):
 			names := []any{}
@@ -339,7 +339,7 @@ func TestSafeSpawnHoldsTheClaimForTheWholeLaunch(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "build-ephemeral", 42), nil
 		}
 		close(entered)
@@ -503,6 +503,8 @@ func TestReconcileSpawnsNothingWhenTheRunnerListIsUnreadable(t *testing.T) {
 	logs := captureLog(t)
 	ghStub(t, func(c ghCall) ([]byte, error) {
 		switch {
+		case isGroupList(c.path):
+			return groupsReply(t, "build-ephemeral", 42), nil
 		case runnersRe.MatchString(c.path):
 			return nil, errors.New("403 resource not accessible")
 		case strings.HasPrefix(c.path, "/orgs/alpha-org/repos"):

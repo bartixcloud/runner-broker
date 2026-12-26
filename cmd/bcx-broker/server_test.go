@@ -333,14 +333,23 @@ func TestSafeSpawnSwallowsFailuresAndLogsWhy(t *testing.T) {
 
 	newServer(fakeTokens{panicVal: "token panic"}).safeSpawn(1, "build", "alpha-org/app")
 	newServer(fakeTokens{err: errors.New("no token")}).safeSpawn(2, "build", "alpha-org/app")
-	ghStub(t, func(ghCall) ([]byte, error) { return nil, &httpError{code: 403, body: "rate limited"} })
+	// The runner-group read (preflight) succeeds; the mint is what fails.
+	mintFails := func(err error) func(ghCall) ([]byte, error) {
+		return func(c ghCall) ([]byte, error) {
+			if isGroupList(c.path) {
+				return groupsReply(t, "build-ephemeral", 42), nil
+			}
+			return nil, err
+		}
+	}
+	ghStub(t, mintFails(&httpError{code: 403, body: "rate limited"}))
 	srv.safeSpawn(3, "build", "alpha-org/app")
-	ghStub(t, func(ghCall) ([]byte, error) { return nil, errors.New("connection reset") })
+	ghStub(t, mintFails(errors.New("connection reset")))
 	srv.safeSpawn(4, "build", "alpha-org/app")
 
 	for _, want := range []string{
 		"spawn failed for job 1", "token panic",
-		"github api error spawning for job 2", "no token",
+		"preflight for job 2", "no token",
 		"github api error spawning for job 3", "HTTP 403",
 		"spawn failed for job 4", "connection reset",
 	} {
@@ -646,6 +655,7 @@ func runEnv(t *testing.T, tiersYAMLContent string) (func(string) (string, bool),
 	sock := filepath.Join(dir, "alpha-org.sock")
 	e := orgEnv()
 	e["BROKER_SOCKET"] = sock
+	e["BROKER_STATE_DIR"] = t.TempDir()
 	e["BROKER_TIERS_FILE"] = tiersPath
 	e["BROKER_SECRETS_AGE"] = filepath.Join(dir, "absent.age")
 	// run installs the config globals; restore them for the next test.
@@ -674,16 +684,17 @@ func runEnv(t *testing.T, tiersYAMLContent string) (func(string) (string, bool),
 var brokerEnvNames = []string{"BROKER_TENANT", "BROKER_TARGET_KIND", "BROKER_TARGET", "BROKER_REPOS",
 	"BROKER_INSTALLATION_ID", "BROKER_INCUS_PROJECT", "BROKER_SOCKET", "BROKER_TIERS_FILE", "BROKER_AGE_KEY",
 	"BROKER_SECRETS_AGE", "BROKER_CAPACITY_MEM", "BROKER_MEM_FLOOR", "BROKER_RUNNER_GROUP_ID",
-	"BROKER_HCLOUD_TOKEN_FILE"}
+	"BROKER_HCLOUD_TOKEN_FILE", "BROKER_STATE_DIR"}
 
 // waitNoReservations blocks until every spawn that reserved a slot has released
-// it, i.e. has fully returned.
+// it and given up its job claim, i.e. has fully returned. The claim goes last:
+// after the reservation the spawn still records its runner in the ledger.
 func waitNoReservations(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		launchLock.Lock()
-		n := reserved["build"]
+		n := reserved["build"] + len(claimed)
 		launchLock.Unlock()
 		if n == 0 {
 			return
@@ -741,7 +752,7 @@ func TestRunServesOnTheUnixSocketWithNoTierSecrets(t *testing.T) {
 	lookup, sock := runEnv(t, buildOnlyTiers())
 	incusStub(t, incusOK)
 	ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "build-ephemeral", 42), nil
 		}
 		return []byte(`{"encoded_jit_config":"JIT"}`), nil
@@ -812,7 +823,7 @@ func postUnix(t *testing.T, sock string, payload map[string]any) {
 func TestRunDrainsInFlightSpawnsBeforeReturning(t *testing.T) {
 	lookup, sock := runEnv(t, buildOnlyTiers())
 	ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "build-ephemeral", 42), nil
 		}
 		return []byte(`{"encoded_jit_config":"JIT"}`), nil
@@ -853,7 +864,7 @@ func TestRunGivesUpDrainingAfterTheBound(t *testing.T) {
 	swap(t, &drainTimeout, 200*time.Millisecond)
 	lookup, sock := runEnv(t, buildOnlyTiers())
 	ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "build-ephemeral", 42), nil
 		}
 		return []byte(`{"encoded_jit_config":"JIT"}`), nil

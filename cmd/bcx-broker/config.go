@@ -39,6 +39,7 @@ type Config struct {
 	HcloudTokenFile string
 	MaxTotal        int    // hard ceiling over every tier's running runners; 0 = no ceiling
 	DockerSocket    string // the daemon socket of the docker backend
+	StateDir        string // where the spawn ledger lives; the unit's StateDirectory
 	SecretsFromEnv  bool   // tier secrets come from the environment, not the age file
 
 	// The second GitHub App, which registers repo-level runners (free plan: no
@@ -145,6 +146,10 @@ func loadConfig(lookup func(string) (string, bool)) (Config, error) {
 	cfg.DockerSocket = get("BROKER_DOCKER_SOCKET", "/var/run/docker.sock")
 	if !filepath.IsAbs(cfg.DockerSocket) {
 		fail("BROKER_DOCKER_SOCKET=%q must be an absolute path", cfg.DockerSocket)
+	}
+	cfg.StateDir = get("BROKER_STATE_DIR", "/var/lib/bcx-broker")
+	if !filepath.IsAbs(cfg.StateDir) {
+		fail("BROKER_STATE_DIR=%q must be an absolute path", cfg.StateDir)
 	}
 	if v, ok := lookup("BROKER_SECRETS_FROM_ENV"); ok {
 		switch v {

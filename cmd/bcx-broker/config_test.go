@@ -69,6 +69,7 @@ func TestLoadConfigAcceptsTheOrgShape(t *testing.T) {
 		TiersFile: "/etc/bcx-broker/tiers.yml", Socket: "/run/bcx-broker/alpha-org.sock",
 		AgeKey: "/etc/bartixcloud/age.key", SecretsAge: "/etc/bcx-broker/alpha-org.age",
 		HcloudTokenFile: "/etc/bcx-broker/alpha-org.hcloud-token", DockerSocket: "/var/run/docker.sock",
+		StateDir: "/var/lib/bcx-broker",
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("got  %+v\nwant %+v", cfg, want)

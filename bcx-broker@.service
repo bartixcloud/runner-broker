@@ -15,6 +15,11 @@ EnvironmentFile=/etc/bcx-broker/%i.env
 RuntimeDirectory=bcx-broker
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
+# The spawn ledger (/var/lib/bcx-broker/<tenant>.spawns.json): how many runners each
+# job already caused, kept across restarts so a restart cannot reopen a spawn loop.
+# Shared by every tenant broker, one file per tenant; BROKER_STATE_DIR defaults to it.
+StateDirectory=bcx-broker
+StateDirectoryMode=0700
 # Runs as root: it reads the App private key and drives the local incus socket.
 # The binary is root-owned and replaced atomically by install.sh, never in place.
 ExecStart=/opt/bcx-broker/bcx-broker

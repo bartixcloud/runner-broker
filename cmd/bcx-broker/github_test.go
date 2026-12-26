@@ -175,7 +175,7 @@ func TestMintPostsToOrgPath(t *testing.T) {
 	swap(t, &target, "alpha-org")
 	swap(t, &tenantOwner, "alpha-org")
 	calls := ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "build-ephemeral", 42), nil
 		}
 		return []byte(`{"encoded_jit_config":"JIT"}`), nil
@@ -204,7 +204,7 @@ func TestMintMintsSelfHostedTenantAndTierOnly(t *testing.T) {
 	swap(t, &target, "alpha-org")
 	swap(t, &tenantOwner, "alpha-org")
 	calls := ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			return groupsReply(t, "infra-ephemeral", 99), nil
 		}
 		return []byte(`{"encoded_jit_config":"fake-jit"}`), nil
@@ -228,7 +228,7 @@ func TestMintPostsToRepoPathForUserTenant(t *testing.T) {
 	swap(t, &repos, []string{"some-repo"})
 	swap(t, &runnerGroupDefault, 1)
 	calls := ghStub(t, func(c ghCall) ([]byte, error) {
-		if strings.HasSuffix(c.path, "/runner-groups") {
+		if isGroupList(c.path) {
 			t.Error("runner-groups must not be queried for a user tenant")
 		}
 		return []byte(`{"encoded_jit_config":"JIT"}`), nil

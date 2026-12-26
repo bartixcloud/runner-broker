@@ -71,6 +71,9 @@ func TestBrokerTemplateReadsAppThenTenantEnvAndKeepsSharedSocketDir(t *testing.T
 	bExpect(t, u, "Service", "RuntimeDirectory", "bcx-broker")
 	bExpect(t, u, "Service", "RuntimeDirectoryMode", "0700")
 	bExpect(t, u, "Service", "RuntimeDirectoryPreserve", "yes")
+	// The spawn ledger lives here; without it the broker refuses to start.
+	bExpect(t, u, "Service", "StateDirectory", "bcx-broker")
+	bExpect(t, u, "Service", "StateDirectoryMode", "0700")
 	bExpect(t, u, "Service", "Type", "simple")
 	bExpect(t, u, "Service", "Restart", "on-failure")
 	bExpect(t, u, "Install", "WantedBy", "multi-user.target")
